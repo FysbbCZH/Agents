@@ -21,7 +21,7 @@ uv run pytest -v
 
 ## 接入主 Agent（MCP 配置示例）
 
-在支持 MCP 的主 Agent（如 Antigravity / Claude Code / Cursor）配置中添加：
+在支持 MCP 的主 Agent（如 Antigravity / Claude Code / Cursor）配置中添加，并将 `/path/to/Agents` 替换为本机克隆后的仓库绝对路径：
 
 ```json
 {
@@ -30,7 +30,7 @@ uv run pytest -v
       "command": "uv",
       "args": [
         "--directory",
-        "/Users/chengziheng/Local_projects/Agents",
+        "/path/to/Agents",
         "run",
         "agent-collab-mcp"
       ]
