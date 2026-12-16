@@ -57,6 +57,20 @@ class AntigravityHostAdapter(HostAdapter):
         )
         return base / self.PLUGIN_NAME
 
+    def _discover_repo_skills(self, repo: Path) -> list[Path]:
+        """发现仓库 skills/ 下所有包含 SKILL.md 的技能目录。"""
+        skills_root = repo / "skills"
+        if not skills_root.is_dir():
+            raise FileNotFoundError(f"未找到仓库 skills 目录: {skills_root}")
+        found = sorted(
+            child
+            for child in skills_root.iterdir()
+            if child.is_dir() and (child / "SKILL.md").is_file()
+        )
+        if not found:
+            raise FileNotFoundError(f"仓库 {skills_root} 下未找到任何包含 SKILL.md 的技能目录")
+        return found
+
     def install(
         self,
         repo_root: Path,
@@ -66,9 +80,7 @@ class AntigravityHostAdapter(HostAdapter):
         uv_executable: str | None = None,
     ) -> HostInstallResult:
         repo = repo_root.expanduser().resolve()
-        src_skill_dir = repo / "skills" / "agent-collab"
-        if not (src_skill_dir / "SKILL.md").is_file():
-            raise FileNotFoundError(f"未找到 Skill 文件: {src_skill_dir / 'SKILL.md'}")
+        skill_sources = self._discover_repo_skills(repo)
 
         uv_bin = resolve_uv_executable(uv_executable)
         plugin_dir = self._plugin_dir(target_root)
@@ -78,7 +90,7 @@ class AntigravityHostAdapter(HostAdapter):
         plugin_manifest = {
             "name": "Agent Collab",
             "version": __version__,
-            "description": "多 Agent 协作调度框架（MCP Server + 协作 SOP Skill）",
+            "description": "多 Agent 协作调度框架（MCP Server + agent-collab 与 dev-by-spec 系列技能包）",
         }
         (plugin_dir / "plugin.json").write_text(
             json.dumps(plugin_manifest, ensure_ascii=False, indent=2) + "\n",
@@ -104,21 +116,44 @@ class AntigravityHostAdapter(HostAdapter):
             encoding="utf-8",
         )
 
-        # 3. 挂载 skills/agent-collab（优先软链接以便热更新；不支持时自动降级 copy）
+        # 3. 挂载仓库中全部 skills/*（优先软链接以便热更新；不支持时自动降级 copy）
         skills_parent = plugin_dir / "skills"
         skills_parent.mkdir(parents=True, exist_ok=True)
-        dest_skill_dir = skills_parent / "agent-collab"
-        self._remove_path(dest_skill_dir)
+        expected_names = {src.name for src in skill_sources}
+        # 清理旧版残留或已删除的技能挂载
+        for existing in list(skills_parent.iterdir()):
+            if existing.name not in expected_names:
+                self._remove_path(existing)
 
         actual_mode: InstallMode = mode
-        if mode == "link":
-            try:
-                dest_skill_dir.symlink_to(src_skill_dir, target_is_directory=True)
-            except OSError:
+        mounted_names: list[str] = []
+        for src_skill_dir in skill_sources:
+            dest_skill_dir = skills_parent / src_skill_dir.name
+            self._remove_path(dest_skill_dir)
+            if mode == "link":
+                try:
+                    dest_skill_dir.symlink_to(src_skill_dir, target_is_directory=True)
+                except OSError:
+                    shutil.copytree(src_skill_dir, dest_skill_dir)
+                    actual_mode = "copy"
+            else:
                 shutil.copytree(src_skill_dir, dest_skill_dir)
-                actual_mode = "copy"
-        else:
-            shutil.copytree(src_skill_dir, dest_skill_dir)
+            mounted_names.append(src_skill_dir.name)
+
+        details: dict[str, str] = {
+            "plugin_json": str(plugin_dir / "plugin.json"),
+            "mcp_config": str(plugin_dir / "mcp_config.json"),
+            "skills_dir": str(skills_parent),
+            "skills": ", ".join(mounted_names),
+        }
+
+        # 若同级目录存在独立的 dev-by-spec 插件且本次已内置同名技能，提示避免重复加载
+        legacy_dev_by_spec = plugin_dir.parent / "dev-by-spec"
+        if "dev-by-spec" in expected_names and legacy_dev_by_spec.exists():
+            details["duplicate_plugin_warning"] = (
+                f"检测到已安装独立插件 {legacy_dev_by_spec}，而 agent-collab 已内置 dev-by-spec 系列技能；"
+                "建议在 Plugins Manager 中禁用或移除旧的 dev-by-spec 插件以避免同名技能重复显示。"
+            )
 
         return HostInstallResult(
             host=self.name,
@@ -127,12 +162,7 @@ class AntigravityHostAdapter(HostAdapter):
             install_dir=str(plugin_dir),
             mode=actual_mode,
             mcp_command=f"{uv_bin} --directory {repo} run agent-collab-mcp",
-            details={
-                "plugin_json": str(plugin_dir / "plugin.json"),
-                "mcp_config": str(plugin_dir / "mcp_config.json"),
-                "skill_target": str(dest_skill_dir),
-                "skill_source": str(src_skill_dir),
-            },
+            details=details,
         )
 
     def uninstall(self, *, target_root: Path | None = None) -> HostInstallResult:
@@ -151,13 +181,17 @@ class AntigravityHostAdapter(HostAdapter):
     def status(self, *, target_root: Path | None = None) -> HostInstallResult:
         plugin_dir = self._plugin_dir(target_root)
         mcp_path = plugin_dir / "mcp_config.json"
-        skill_path = plugin_dir / "skills" / "agent-collab"
+        skills_parent = plugin_dir / "skills"
         installed = (plugin_dir / "plugin.json").is_file() and mcp_path.is_file()
+
+        mounted_skills: list[str] = []
         mode: str | None = None
-        if skill_path.is_symlink():
-            mode = "link"
-        elif skill_path.is_dir():
-            mode = "copy"
+        if skills_parent.is_dir():
+            for child in sorted(skills_parent.iterdir()):
+                if (child / "SKILL.md").is_file():
+                    mounted_skills.append(child.name)
+                    if mode is None:
+                        mode = "link" if child.is_symlink() else "copy"
 
         mcp_cmd: str | None = None
         if mcp_path.is_file():
@@ -177,6 +211,7 @@ class AntigravityHostAdapter(HostAdapter):
             install_dir=str(plugin_dir),
             mode=mode,
             mcp_command=mcp_cmd,
+            details={"skills": ", ".join(mounted_skills)} if mounted_skills else {},
         )
 
     @staticmethod

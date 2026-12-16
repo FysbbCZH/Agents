@@ -1,0 +1,7 @@
+interface:
+  display_name: "dev-by-spec.coding"
+  short_description: "按已批准 Plan 复核规范基线、拆分 Task 并推进编码"
+  default_prompt: "使用 $dev-by-spec-coding 根据已批准的 Plan 生成任务清单并开始编码。"
+
+policy:
+  allow_implicit_invocation: true

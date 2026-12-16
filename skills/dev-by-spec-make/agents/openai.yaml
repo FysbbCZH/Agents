@@ -1,0 +1,7 @@
+interface:
+  display_name: "dev-by-spec.make"
+  short_description: "仅供工程师手动调用，用最小改动创建或修改项目 Spec"
+  default_prompt: "使用 $dev-by-spec-make 创建或最小化修改相关 Spec。"
+
+policy:
+  allow_implicit_invocation: false

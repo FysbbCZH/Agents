@@ -10,10 +10,16 @@ from agent_collab.host.installer import AntigravityHostAdapter, main
 
 def _make_fake_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "fake_repo"
-    skill_dir = repo / "skills" / "agent-collab"
-    skill_dir.mkdir(parents=True)
+    for name, body in (
+        ("agent-collab", "# SOP v1\n"),
+        ("dev-by-spec", "# Spec Plan\n"),
+        ("dev-by-spec-coding", "# Spec Coding\n"),
+        ("dev-by-spec-make", "# Spec Make\n"),
+    ):
+        skill_dir = repo / "skills" / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
     (repo / "pyproject.toml").write_text("[project]\nname = 'agent-collab'\n", encoding="utf-8")
-    (skill_dir / "SKILL.md").write_text("# SOP v1\n", encoding="utf-8")
     return repo
 
 
@@ -77,3 +83,24 @@ def test_antigravity_install_copy_mode_via_cli(tmp_path: Path) -> None:
     skill_dir = plugins_root / "agent-collab" / "skills" / "agent-collab"
     assert skill_dir.is_dir() and not skill_dir.is_symlink()
     assert (skill_dir / "SKILL.md").read_text(encoding="utf-8") == "# SOP v1\n"
+
+
+def test_antigravity_mounts_all_skills_and_warns_legacy_dev_by_spec(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path)
+    plugins_root = tmp_path / "plugins_warn"
+    # 模拟已存在旧的独立 dev-by-spec 插件
+    (plugins_root / "dev-by-spec").mkdir(parents=True)
+
+    adapter = AntigravityHostAdapter()
+    res = adapter.install(
+        repo_root=repo,
+        mode="link",
+        target_root=plugins_root,
+        uv_executable="/usr/local/bin/uv",
+    )
+    assert "agent-collab" in res.details["skills"]
+    assert "dev-by-spec-coding" in res.details["skills"]
+    assert "duplicate_plugin_warning" in res.details
+
+    st = adapter.status(target_root=plugins_root)
+    assert "dev-by-spec-make" in st.details["skills"]

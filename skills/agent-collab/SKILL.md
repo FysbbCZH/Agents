@@ -49,3 +49,10 @@ description: 指导主 Agent 通过 agent-collab MCP 调度辅助 Agent（如 De
 - **某轮改坏需要撤销（支持非 Git 项目）**：调用 `rollback_round(task_id, round_number)` 一键将项目业务文件恢复到该轮执行前快照，然后再重新派发或接管。
 - **验证通过**：调用 `accept_task(task_id)` 关闭任务并清理快照缓存，向用户汇报最终结果。
 - **跨会话恢复**：若 MCP Server 重启，可先调用 `list_workspace_tasks(workspace)` 找到历史 `task_id`，再调用 `load_task(workspace, task_id)` 恢复审查或返工。
+
+## 5. 与 `dev-by-spec` 规范开发流程联用
+本框架同时内置了 `dev-by-spec-make`、`dev-by-spec`、`dev-by-spec-coding` 规范驱动开发技能，联用时必须严格区分阶段边界：
+
+1. **禁止派发阶段**：`$dev-by-spec-make`（写/改 `specs/`）与 `$dev-by-spec`（读规范、查冲突、同步 `.agents/plans/`）必须由主 Agent 亲自完成，严禁派发给辅助 Agent。
+2. **推荐派发阶段**：仅在工程师明确批准 Plan、进入 `$dev-by-spec-coding` 并通过 `verify_spec_baseline.py` 复核且生成 `.agents/tasks/*.task.md` 之后，将核心编码/测试 Task 委派给辅助 Agent。
+3. **防越界验收**：派发时在 `plan_markdown` 显式禁止修改 `specs/`、`.agents/plans/`、`.agents/tasks/`；收尾时核查客观变更（含 `agent_artifacts_*`），确保辅助 Agent 未越界改动规范或状态文件。

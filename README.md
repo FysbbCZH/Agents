@@ -4,9 +4,12 @@
 
 ## 架构概览
 
-1. **主 Agent 接入层 (`src/agent_collab/host/`)**：
-   - 运行时入口：标准 MCP Server（`MCPServer`）+ `skills/agent-collab/SKILL.md` 协作 SOP。
-   - 宿主安装适配器（`HostAdapter` + `agent-collab-install`）：将框架自动挂载到目标主 Agent（内置 Antigravity 全局插件适配，预留 Codex / DeepSeek / Claude Code 等扩展接口）。
+1. **主 Agent 接入层 (`src/agent_collab/host/` 与 `skills/`)**：
+   - 运行时入口：标准 MCP Server（`MCPServer`）。
+   - 内置技能套件（`skills/`）：
+     - `agent-collab`：多 Agent 协作调度、路由门槛、双轨验收与回滚 SOP。
+     - `dev-by-spec-make` / `dev-by-spec` / `dev-by-spec-coding`：分层规范驱动开发技能组，已与 `agent-collab` 双向打通（规范与计划审核由主 Agent 独占把关，批准后的编码 Task 阶段可无缝委派辅助 Agent 执行）。
+   - 宿主安装适配器（`HostAdapter` + `agent-collab-install`）：自动发现并挂载全部内置技能与 MCP 配置到目标主 Agent（内置 Antigravity 全局插件适配，预留 Codex / DeepSeek / Claude Code 等扩展接口）。
 2. **统一控制器 (`src/agent_collab/controller/`)**：
    - `WorkerRegistry`：辅助 Agent 注册与健康检查。
    - `TaskManager`：异步任务状态机、跨进程持久化恢复（`load_task` / `list_workspace_tasks`）、返工轮次调度、按轮次回滚（`rollback_round`）及防递归守卫（星型拓扑，禁止辅助 Agent 嵌套调用）。
