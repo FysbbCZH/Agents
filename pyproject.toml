@@ -21,6 +21,7 @@ dev = [
 
 [project.scripts]
 agent-collab-mcp = "agent_collab.host.mcp_server:main"
+agent-collab-install = "agent_collab.host.installer:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_collab"]

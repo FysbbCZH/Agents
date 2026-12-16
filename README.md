@@ -4,7 +4,9 @@
 
 ## 架构概览
 
-1. **主 Agent 接入层 (`src/agent_collab/host/`)**：标准 MCP Server（`MCPServer`）+ `skills/agent-collab/SKILL.md` 协作 SOP。
+1. **主 Agent 接入层 (`src/agent_collab/host/`)**：
+   - 运行时入口：标准 MCP Server（`MCPServer`）+ `skills/agent-collab/SKILL.md` 协作 SOP。
+   - 宿主安装适配器（`HostAdapter` + `agent-collab-install`）：将框架自动挂载到目标主 Agent（内置 Antigravity 全局插件适配，预留 Codex / DeepSeek / Claude Code 等扩展接口）。
 2. **统一控制器 (`src/agent_collab/controller/`)**：
    - `WorkerRegistry`：辅助 Agent 注册与健康检查。
    - `TaskManager`：异步任务状态机、跨进程持久化恢复（`load_task` / `list_workspace_tasks`）、返工轮次调度、按轮次回滚（`rollback_round`）及防递归守卫（星型拓扑，禁止辅助 Agent 嵌套调用）。
@@ -19,9 +21,26 @@ uv sync --extra dev
 uv run pytest -v
 ```
 
-## 接入主 Agent（MCP 配置示例）
+## 接入主 Agent
 
-在支持 MCP 的主 Agent（如 Antigravity / Claude Code / Cursor）配置中添加，并将 `/path/to/Agents` 替换为本机克隆后的仓库绝对路径：
+### 方式一：一键安装到 Antigravity（推荐）
+
+安装器会自动检测本机 `uv` 与仓库绝对路径，在 `~/.gemini/config/plugins/agent-collab/` 生成全局插件（默认使用软链接挂载 Skill，后续 `git pull` 或开发改代码后只需刷新 MCP 即可实时生效）：
+
+```bash
+# 安装（默认 link 热同步模式；如不需要软链接可加 --mode copy）
+uv run agent-collab-install --host antigravity
+
+# 查看安装状态
+uv run agent-collab-install --host antigravity --status
+
+# 卸载
+uv run agent-collab-install --host antigravity --uninstall
+```
+
+### 方式二：通用 MCP 手动配置示例
+
+在任意支持 MCP 的主 Agent（如 Claude Code / Cursor / Codex）配置中添加，并将 `/path/to/Agents` 替换为本机克隆后的仓库绝对路径：
 
 ```json
 {
