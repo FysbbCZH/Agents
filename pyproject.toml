@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-collab"
-version = "0.2.0"
+version = "0.3.0"
 description = "Multi-agent collaboration framework with MCP host integration, unified controller, and pluggable worker adapters."
 readme = "README.md"
 requires-python = ">=3.11"

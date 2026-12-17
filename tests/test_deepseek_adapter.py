@@ -9,10 +9,13 @@ from pathlib import Path
 import pytest
 
 from agent_collab.adapters.deepseek import (
+    DEFAULT_REASONING_EFFORT,
     DeepSeekHarnessAdapter,
     apply_dsh_event,
     build_runtime_patch_yaml,
+    normalize_reasoning_effort,
     parse_dsh_event,
+    read_desktop_account_defaults,
 )
 from agent_collab.models import ExecutionPolicy, WorkerRunRequest, WorkerRunStatus
 
@@ -182,6 +185,62 @@ def test_build_runtime_patch_yaml() -> None:
 
     with pytest.raises(ValueError):
         build_runtime_patch_yaml(enable_account_auth=False, reasoning_effort="ultra")
+
+
+def test_deepseek_flash_medium_effort_normalizes_to_high(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """deepseek-flash 不支持 medium，应自动归一化为 high；其他模型保留 medium。"""
+    assert DEFAULT_REASONING_EFFORT == "high"
+    assert normalize_reasoning_effort("deepseek-flash", "medium") == "high"
+    assert normalize_reasoning_effort("deepseek-flash", "low") == "low"
+    assert normalize_reasoning_effort("deepseek-chat", "medium") == "medium"
+
+    yml_flash = build_runtime_patch_yaml(
+        enable_account_auth=True,
+        model=None,
+        reasoning_effort="medium",
+    )
+    assert yml_flash is not None
+    assert "model: deepseek-flash" in yml_flash
+    assert "reasoningEffort: high" in yml_flash
+
+    # 验证从模拟桌面配置读取默认 model 与 reasoningEffort
+    dsh_home = tmp_path / "dsh_home"
+    patch_file = dsh_home / "profiles" / "desktop" / "cordis.patch.yml"
+    patch_file.parent.mkdir(parents=True)
+    patch_file.write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: deepseek-account\n"
+        "    model: deepseek-flash\n"
+        "    reasoningEffort: high\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+    assert read_desktop_account_defaults() == ("deepseek-flash", "high")
+
+
+def test_build_command_includes_extra_writable_dirs(tmp_path: Path) -> None:
+    fake_dsh = tmp_path / "dsh"
+    fake_dsh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_dsh.chmod(fake_dsh.stat().st_mode | stat.S_IEXEC)
+
+    extra_dir = tmp_path / "shared_dir"
+    extra_dir.mkdir()
+    adapter = DeepSeekHarnessAdapter(executable=str(fake_dsh))
+    req = WorkerRunRequest(
+        task_id="task-add-dir",
+        round_number=1,
+        workspace=tmp_path,
+        prompt="hi",
+        round_dir=tmp_path / "r1",
+        extra_writable_dirs=[extra_dir],
+    )
+    cmd = adapter.build_command(req)
+    idx = cmd.index("--add-dir")
+    assert cmd[idx + 1] == str(extra_dir.resolve())
 
 
 @pytest.mark.asyncio

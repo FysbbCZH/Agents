@@ -89,6 +89,98 @@ def _matches_ignore(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
+_GLOB_CHARS = frozenset({"*", "?", "["})
+
+
+def _has_glob(pattern: str) -> bool:
+    return any(ch in pattern for ch in _GLOB_CHARS)
+
+
+def normalize_scope_paths(paths: list[str] | None) -> list[str]:
+    """规范化工作区相对路径/目录白名单，禁止绝对路径或向上越界（..）。"""
+    if not paths:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = raw.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        if not norm or norm == ".":
+            continue
+        if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+            raise ValueError(f"allowed_paths 必须为工作区相对路径，不能是绝对路径: {raw!r}")
+        parts = norm.split("/")
+        if any(p == ".." for p in parts):
+            raise ValueError(f"allowed_paths 不允许包含向上越界段 '..': {raw!r}")
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def path_in_scope(rel_path: str, scope_paths: list[str] | None) -> bool:
+    """判断相对路径是否落入指定作用域列表内（空列表表示整个工作区）。"""
+    if not scope_paths:
+        return True
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for pat in scope_paths:
+        if _has_glob(pat):
+            if fnmatch.fnmatch(norm, pat):
+                return True
+        else:
+            if norm == pat or norm.startswith(f"{pat}/"):
+                return True
+    return False
+
+
+def _static_prefix(pattern: str) -> str:
+    """提取路径模式中首个通配符之前的静态目录前缀。"""
+    parts = pattern.split("/")
+    static: list[str] = []
+    for part in parts:
+        if _has_glob(part):
+            break
+        static.append(part)
+    return "/".join(static)
+
+
+def find_scope_overlaps(paths_a: list[str], paths_b: list[str]) -> list[str]:
+    """检测两个写任务作用域列表是否存在交集或重叠风险。"""
+    if not paths_a or not paths_b:
+        return ["<workspace-wide>"]
+
+    overlaps: list[str] = []
+    seen: set[str] = set()
+    for a in paths_a:
+        for b in paths_b:
+            conflict = False
+            if not _has_glob(a) and not _has_glob(b):
+                if a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/"):
+                    conflict = True
+            else:
+                if fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+                    conflict = True
+                else:
+                    pa = _static_prefix(a)
+                    pb = _static_prefix(b)
+                    if (
+                        not pa
+                        or not pb
+                        or pa == pb
+                        or pa.startswith(f"{pb}/")
+                        or pb.startswith(f"{pa}/")
+                    ):
+                        conflict = True
+            if conflict:
+                pair = a if a == b else f"{a} <-> {b}"
+                if pair not in seen:
+                    seen.add(pair)
+                    overlaps.append(pair)
+    return overlaps
+
+
 class WorkspaceTracker:
     """工作区增量变更追踪器（Git 优先感知忽略规则，非 Git 自动降级为文件树快照）。"""
 
@@ -272,8 +364,15 @@ class WorkspaceTracker:
         after: WorkspaceSnapshot,
         diff_output_path: Path,
         preview_char_limit: int = 4000,
+        allowed_paths: list[str] | None = None,
+        concurrent_peer_paths: list[str] | None = None,
     ) -> ChangeSummary:
-        """对比前后快照，生成精准的增量变更清单与 Unified Diff。"""
+        """对比前后快照，生成精准的增量变更清单与 Unified Diff。
+
+        当提供 allowed_paths / concurrent_peer_paths 时：
+        - 归属于并行兄弟任务领地且不在本任务白名单内的文件变更将自动排除并记入 excluded_concurrent_changes；
+        - 既不在本任务白名单内、也不属于并行兄弟任务领地的变更将保留在 Diff 中，并标入 out_of_scope_changes。
+        """
         summary = ChangeSummary(mode=after.mode)
         all_paths = sorted(set(before.entries) | set(after.entries))
         patch_chunks: list[str] = []
@@ -281,7 +380,22 @@ class WorkspaceTracker:
         for rel in all_paths:
             prev = before.entries.get(rel)
             curr = after.entries.get(rel)
+            changed = (
+                (prev is None and curr is not None)
+                or (prev is not None and curr is None)
+                or (prev is not None and curr is not None and prev.sha256 != curr.sha256)
+            )
+            if not changed:
+                continue
+
             is_artifact = _is_agent_artifact(rel)
+            if not is_artifact and allowed_paths:
+                in_self_scope = path_in_scope(rel, allowed_paths)
+                if not in_self_scope:
+                    if concurrent_peer_paths and path_in_scope(rel, concurrent_peer_paths):
+                        summary.excluded_concurrent_changes.append(rel)
+                        continue
+                    summary.out_of_scope_changes.append(rel)
 
             if prev is None and curr is not None:
                 if is_artifact:
@@ -395,14 +509,21 @@ class WorkspaceTracker:
         target: WorkspaceSnapshot,
         task_id: str,
         round_number: int,
+        *,
+        include_paths: list[str] | None = None,
+        exclude_paths: list[str] | None = None,
     ) -> RollbackResult:
-        """将当前工作区的项目业务文件回滚到指定快照状态（兼容非 Git 项目）。"""
+        """将当前工作区的项目业务文件回滚到指定快照状态（兼容非 Git 项目与并行作用域隔离）。"""
         current = self.capture(cache_text_blobs=False)
         result = RollbackResult(task_id=task_id, round_number=round_number)
         all_paths = sorted(set(target.entries) | set(current.entries))
 
         for rel in all_paths:
             if _is_collab_metadata(rel) or _is_agent_artifact(rel):
+                continue
+            if exclude_paths and path_in_scope(rel, exclude_paths):
+                continue
+            if include_paths and not path_in_scope(rel, include_paths):
                 continue
             prev = target.entries.get(rel)
             curr = current.entries.get(rel)
@@ -443,11 +564,17 @@ def detect_report_discrepancies(
     changes: ChangeSummary,
     worker_report: str,
 ) -> list[str]:
-    """交叉比对客观文件变更与辅助 Agent 自报摘要，识别漏报与不存在路径。"""
-    if not worker_report or not worker_report.strip():
-        return []
-
+    """交叉比对客观文件变更与辅助 Agent 自报摘要，识别越界修改、漏报与不存在路径。"""
     discrepancies: list[str] = []
+
+    for rel in changes.out_of_scope_changes:
+        discrepancies.append(
+            f"out_of_scope_change: 客观变更了允许白名单外的文件 `{rel}`，请核查是否越界"
+        )
+
+    if not worker_report or not worker_report.strip():
+        return discrepancies
+
     report_norm = worker_report.replace("\\", "/")
 
     changed_all = changes.created + changes.modified + changes.deleted

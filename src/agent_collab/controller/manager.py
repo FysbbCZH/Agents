@@ -12,6 +12,7 @@ from agent_collab.config import (
     ENV_COLLAB_DEPTH,
     ENV_COLLAB_ROLE,
     ENV_COLLAB_TASK_ID,
+    get_collab_cache_dir,
     get_collab_root,
     get_recursion_depth,
 )
@@ -22,6 +23,8 @@ from agent_collab.controller.tracker import (
     WorkspaceTracker,
     detect_report_discrepancies,
     extract_file_diff,
+    find_scope_overlaps,
+    normalize_scope_paths,
 )
 from agent_collab.models import (
     ExecutionPolicy,
@@ -41,6 +44,10 @@ class RecursionForbiddenError(RuntimeError):
     """辅助 Agent 试图递归调用协作框架时抛出的错误。"""
 
 
+class ParallelConflictError(RuntimeError):
+    """同工作区并行写任务作用域重叠或未声明白名单时抛出的冲突错误。"""
+
+
 @dataclass
 class _ActiveRun:
     """内存中维护的活动任务运行时状态。"""
@@ -51,6 +58,7 @@ class _ActiveRun:
     handle: WorkerHandle | None = None
     pre_snapshot: WorkspaceSnapshot | None = None
     finalized_round: int = 0
+    concurrent_peer_scopes: set[str] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -76,14 +84,84 @@ class TaskManager:
     async def health_check_workers(self) -> list[HealthStatus]:
         return await self.registry.health_check_all()
 
-    def _build_worker_env(self, task_id: str) -> dict[str, str]:
-        """构造注入子进程的防递归环境变量。"""
+    def _build_worker_env(self, task_id: str, workspace: Path) -> dict[str, str]:
+        """构造注入子进程的防递归与沙箱可写缓存环境变量。"""
         next_depth = get_recursion_depth() + 1
-        return {
+        cache_root = get_collab_cache_dir(workspace)
+        subdirs = {
+            "UV_CACHE_DIR": cache_root / "uv",
+            "PIP_CACHE_DIR": cache_root / "pip",
+            "RUFF_CACHE_DIR": cache_root / "ruff",
+            "MYPY_CACHE_DIR": cache_root / "mypy",
+            "XDG_CACHE_HOME": cache_root / "xdg",
+            "TMPDIR": cache_root / "tmp",
+        }
+        env: dict[str, str] = {
             ENV_COLLAB_ROLE: "worker",
             ENV_COLLAB_DEPTH: str(next_depth),
             ENV_COLLAB_TASK_ID: task_id,
         }
+        for key, path in subdirs.items():
+            path.mkdir(parents=True, exist_ok=True)
+            env[key] = str(path)
+        return env
+
+    async def _refresh_running_workspace_tasks(
+        self,
+        workspace: Path,
+        exclude_task_id: str | None = None,
+    ) -> list[_ActiveRun]:
+        """非阻塞刷新同工作区中所有运行中任务的状态，返回仍处于 RUNNING/REVISING 的列表。"""
+        ws_str = str(workspace.resolve())
+        running_peers: list[_ActiveRun] = []
+        for tid, active in list(self._tasks.items()):
+            if tid == exclude_task_id:
+                continue
+            if active.task.workspace != ws_str:
+                continue
+            if active.task.status in (TaskStatus.RUNNING, TaskStatus.REVISING):
+                await self.wait_task(tid, wait_sec=0.0)
+            if active.task.status in (TaskStatus.RUNNING, TaskStatus.REVISING):
+                running_peers.append(active)
+        return running_peers
+
+    async def _check_and_register_parallel_peers(
+        self,
+        *,
+        workspace: Path,
+        policy: ExecutionPolicy,
+        allowed_paths: list[str],
+        exclude_task_id: str | None = None,
+    ) -> set[str]:
+        """校验同工作区并发写任务的作用域隔离，无冲突时双向登记兄弟作用域。"""
+        if policy == ExecutionPolicy.READ_ONLY:
+            return set()
+
+        running_peers = await self._refresh_running_workspace_tasks(
+            workspace=workspace,
+            exclude_task_id=exclude_task_id,
+        )
+        write_peers = [
+            p for p in running_peers if p.task.policy != ExecutionPolicy.READ_ONLY
+        ]
+        if not write_peers:
+            return set()
+
+        for peer in write_peers:
+            overlaps = find_scope_overlaps(allowed_paths, peer.task.allowed_paths)
+            if overlaps:
+                raise ParallelConflictError(
+                    f"PARALLEL_CONFLICT: 工作区 {workspace} 已有正在运行的写任务 "
+                    f"{peer.task.task_id}（{peer.task.title}），作用域冲突: {', '.join(overlaps)}。"
+                    "如需在同一工作区并行派发多个写任务，请为所有并发写任务分别指定互不重叠的 allowed_paths。"
+                )
+
+        # 所有并发写任务均声明了无交集的 allowed_paths -> 放行并双向记录兄弟作用域
+        peer_scopes: set[str] = set()
+        for peer in write_peers:
+            peer_scopes.update(peer.task.allowed_paths)
+            peer.concurrent_peer_scopes.update(allowed_paths)
+        return peer_scopes
 
     def _get_active(self, task_id: str) -> _ActiveRun:
         if task_id not in self._tasks:
@@ -135,12 +213,25 @@ class TaskManager:
         idle_timeout_sec: int = 120,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        allowed_paths: list[str] | None = None,
+        extra_writable_dirs: list[str | Path] | None = None,
     ) -> TaskRecord:
-        """创建新任务、采集并落盘 Pre-Snapshot，并异步启动辅助 Agent。"""
+        """创建新任务、校验并行作用域冲突、采集并落盘 Pre-Snapshot，并异步启动辅助 Agent。"""
         self.assert_not_recursive()
         ws_path = Path(workspace).expanduser().resolve()
         if not ws_path.is_dir():
             raise FileNotFoundError(f"目标工作区目录不存在: {ws_path}")
+
+        norm_allowed_paths = normalize_scope_paths(allowed_paths)
+        resolved_extra_dirs = [
+            Path(d).expanduser().resolve() for d in (extra_writable_dirs or [])
+        ]
+
+        peer_scopes = await self._check_and_register_parallel_peers(
+            workspace=ws_path,
+            policy=policy,
+            allowed_paths=norm_allowed_paths,
+        )
 
         adapter = self.registry.get(worker)
         task_id = f"task-{uuid.uuid4().hex[:8]}"
@@ -158,6 +249,7 @@ class TaskManager:
             title=title,
             worker_name=worker,
             plan_markdown=plan_markdown,
+            allowed_paths=norm_allowed_paths,
         )
         prompt_path = store.write_round_prompt(round_num, prompt)
 
@@ -172,7 +264,8 @@ class TaskManager:
             model=model,
             reasoning_effort=reasoning_effort,
             round_dir=round_dir,
-            env_overrides=self._build_worker_env(task_id),
+            extra_writable_dirs=resolved_extra_dirs,
+            env_overrides=self._build_worker_env(task_id, ws_path),
         )
         handle = await adapter.start(req)
 
@@ -194,6 +287,8 @@ class TaskManager:
             policy=policy,
             model=model,
             reasoning_effort=reasoning_effort,
+            allowed_paths=norm_allowed_paths,
+            extra_writable_dirs=[str(d) for d in resolved_extra_dirs],
             status=TaskStatus.RUNNING,
             current_round=round_num,
             plan_file=str(plan_path),
@@ -207,13 +302,14 @@ class TaskManager:
             tracker=tracker,
             handle=handle,
             pre_snapshot=pre_snapshot,
+            concurrent_peer_scopes=peer_scopes,
         )
         return task.model_copy(deep=True)
 
     async def wait_task(
         self,
         task_id: str,
-        wait_sec: float = 30.0,
+        wait_sec: float = 60.0,
     ) -> TaskRecord:
         """等待任务最多 wait_sec 秒；实时同步步数/工具进度，并在本轮结束时自动采集 Diff。"""
         active = self._get_active(task_id)
@@ -225,6 +321,89 @@ class TaskManager:
             run_status = await adapter.wait(active.handle, timeout_sec=wait_sec)
             await self._sync_round_status(active, run_status)
         return active.task.model_copy(deep=True)
+
+    async def wait_tasks(
+        self,
+        task_ids: list[str] | None = None,
+        wait_sec: float = 60.0,
+        return_when: str = "first_completed",
+    ) -> list[TaskRecord]:
+        """并发等待多个任务；支持任意一个先完成即唤醒（first_completed）或等待全部完成（all_completed）。"""
+        if return_when not in ("first_completed", "all_completed"):
+            raise ValueError(
+                f"不支持的 return_when={return_when!r}，可选: 'first_completed' | 'all_completed'"
+            )
+
+        if task_ids is None:
+            target_ids = [
+                tid
+                for tid, a in self._tasks.items()
+                if a.task.status in (TaskStatus.RUNNING, TaskStatus.REVISING)
+            ]
+        else:
+            # 保序去重并提前校验存在性
+            target_ids = list(dict.fromkeys(task_ids))
+            for tid in target_ids:
+                self._get_active(tid)
+
+        if not target_ids:
+            return []
+
+        running_ids: list[str] = []
+        for tid in target_ids:
+            active = self._get_active(tid)
+            if active.handle is not None and active.task.status in (
+                TaskStatus.RUNNING,
+                TaskStatus.REVISING,
+            ):
+                running_ids.append(tid)
+
+        if running_ids and wait_sec > 0:
+            async def _wait_until_done(tid: str) -> tuple[str, WorkerRunStatus]:
+                active = self._get_active(tid)
+                assert active.handle is not None
+                adapter = self.registry.get(active.task.worker)
+                # timeout_sec=None 表示等到任务终结，由外层 asyncio.wait 统一控制 wait_sec
+                status = await adapter.wait(active.handle, timeout_sec=None)
+                return tid, status
+
+            wait_mode = (
+                asyncio.FIRST_COMPLETED
+                if return_when == "first_completed"
+                else asyncio.ALL_COMPLETED
+            )
+            waiters = [asyncio.create_task(_wait_until_done(tid)) for tid in running_ids]
+            done, pending = await asyncio.wait(waiters, timeout=wait_sec, return_when=wait_mode)
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            # 同步已完成 waiter 的结果
+            synced: set[str] = set()
+            for d in done:
+                if not d.cancelled() and d.exception() is None:
+                    tid, status = d.result()
+                    await self._sync_round_status(self._get_active(tid), status)
+                    synced.add(tid)
+
+            # 对其余仍在运行中的任务做一次非阻塞 poll 刷新进度
+            for tid in running_ids:
+                if tid in synced:
+                    continue
+                active = self._get_active(tid)
+                if active.handle is not None and active.task.status in (
+                    TaskStatus.RUNNING,
+                    TaskStatus.REVISING,
+                ):
+                    adapter = self.registry.get(active.task.worker)
+                    status = await adapter.poll(active.handle)
+                    await self._sync_round_status(active, status)
+        elif running_ids:
+            for tid in running_ids:
+                await self.wait_task(tid, wait_sec=0.0)
+
+        return [self._get_active(tid).task.model_copy(deep=True) for tid in target_ids]
 
     async def get_task(self, task_id: str) -> TaskRecord:
         """非阻塞获取最新任务状态。"""
@@ -253,7 +432,11 @@ class TaskManager:
                 task.session_id = run_status.session_id
 
             if run_status.state == "running":
-                task.updated_at = utc_now()
+                now = utc_now()
+                round_rec.duration_sec = round(
+                    max(0.0, (now - round_rec.started_at).total_seconds()), 2
+                )
+                task.updated_at = now
                 active.store.save_task(task)
                 return
 
@@ -262,6 +445,9 @@ class TaskManager:
 
             round_rec.status = run_status.state
             round_rec.finished_at = run_status.finished_at or utc_now()
+            round_rec.duration_sec = round(
+                max(0.0, (round_rec.finished_at - round_rec.started_at).total_seconds()), 2
+            )
             round_rec.worker_report = run_status.final_text
             round_rec.error_code = run_status.error_code
             round_rec.error_message = run_status.error_message
@@ -273,6 +459,8 @@ class TaskManager:
                     before=active.pre_snapshot,
                     after=post_snapshot,
                     diff_output_path=diff_path,
+                    allowed_paths=task.allowed_paths or None,
+                    concurrent_peer_paths=sorted(active.concurrent_peer_scopes) or None,
                 )
                 changes.discrepancies = detect_report_discrepancies(
                     workspace=active.tracker.workspace,
@@ -313,6 +501,14 @@ class TaskManager:
         if active.task.status == TaskStatus.COMPLETED:
             raise RuntimeError(f"任务 {task_id} 已验收完成，无法再发起返工。")
 
+        ws_path = Path(active.task.workspace)
+        peer_scopes = await self._check_and_register_parallel_peers(
+            workspace=ws_path,
+            policy=active.task.policy,
+            allowed_paths=active.task.allowed_paths,
+            exclude_task_id=task_id,
+        )
+
         adapter = self.registry.get(active.task.worker)
         next_round = active.task.current_round + 1
         round_dir = active.store.round_dir(next_round)
@@ -321,6 +517,7 @@ class TaskManager:
             worker_name=active.task.worker,
             round_number=next_round,
             feedback_markdown=feedback_markdown,
+            allowed_paths=active.task.allowed_paths,
         )
         prompt_path = active.store.write_round_prompt(next_round, prompt)
 
@@ -340,7 +537,7 @@ class TaskManager:
         req = WorkerRunRequest(
             task_id=task_id,
             round_number=next_round,
-            workspace=Path(active.task.workspace),
+            workspace=ws_path,
             prompt=prompt,
             policy=active.task.policy,
             timeout_sec=timeout_sec,
@@ -348,7 +545,8 @@ class TaskManager:
             model=eff_model,
             reasoning_effort=eff_reasoning,
             round_dir=round_dir,
-            env_overrides=self._build_worker_env(task_id),
+            extra_writable_dirs=[Path(d) for d in active.task.extra_writable_dirs],
+            env_overrides=self._build_worker_env(task_id, ws_path),
         )
 
         if active.task.session_id and adapter.capability.supports_session_resume:
@@ -369,6 +567,7 @@ class TaskManager:
             stderr_file=str(round_dir / "stderr.log"),
         )
         active.handle = handle
+        active.concurrent_peer_scopes = peer_scopes
         active.task.current_round = next_round
         active.task.model = eff_model
         active.task.reasoning_effort = eff_reasoning
@@ -382,13 +581,30 @@ class TaskManager:
         self,
         task_id: str,
         round_number: int | None = None,
+        scope_only: bool | None = None,
     ) -> RollbackResult:
-        """将项目业务文件一键回滚到指定轮次（默认最新轮次）执行前的状态（兼容非 Git 项目）。"""
+        """将项目业务文件一键回滚到指定轮次（默认最新轮次）执行前的状态（兼容非 Git 与并行作用域隔离）。"""
         active = self._get_active(task_id)
         if active.task.status in (TaskStatus.RUNNING, TaskStatus.REVISING):
             await self.wait_task(task_id, wait_sec=0.0)
         if active.task.status in (TaskStatus.RUNNING, TaskStatus.REVISING):
             raise RuntimeError(f"任务 {task_id} 仍在运行中，请先 cancel_task 再回滚。")
+
+        ws_path = Path(active.task.workspace)
+        running_peers = await self._refresh_running_workspace_tasks(
+            workspace=ws_path,
+            exclude_task_id=task_id,
+        )
+        running_write_peers = [
+            p for p in running_peers if p.task.policy != ExecutionPolicy.READ_ONLY
+        ]
+
+        if running_write_peers and not active.task.allowed_paths:
+            peer_ids = ", ".join(p.task.task_id for p in running_write_peers)
+            raise ParallelConflictError(
+                f"PARALLEL_CONFLICT: 工作区 {ws_path} 仍有其他写任务在运行（{peer_ids}），"
+                "且当前任务未声明 allowed_paths，禁止全工作区回滚以免误伤兄弟任务。"
+            )
 
         target_round = round_number or active.task.current_round
         snap_path = active.store.round_dir(target_round) / "pre_snapshot.json"
@@ -397,10 +613,31 @@ class TaskManager:
                 f"未找到第 {target_round} 轮的快照索引文件: {snap_path}（可能已被清理或为旧版任务）"
             )
         target_snapshot = WorkspaceTracker.load_snapshot(snap_path)
+
+        # 当存在并行兄弟任务或声明了作用域限制时，仅安全回滚本任务白名单（含本轮越界文件）并排除兄弟领地
+        exclude_paths: set[str] = set(active.concurrent_peer_scopes)
+        for p in running_write_peers:
+            exclude_paths.update(p.task.allowed_paths)
+
+        use_scoped = (
+            bool(active.task.allowed_paths)
+            and (scope_only is True or (scope_only is None and bool(exclude_paths)))
+        )
+        include_paths: list[str] | None = None
+        if use_scoped:
+            include_set = set(active.task.allowed_paths)
+            # 若本轮有越界修改，也允许一并回滚（前提是未落入 exclude_paths）
+            for r in active.task.rounds:
+                if r.round_number == target_round and r.changes:
+                    include_set.update(r.changes.out_of_scope_changes)
+            include_paths = sorted(include_set)
+
         return active.tracker.rollback_to_snapshot(
             target=target_snapshot,
             task_id=task_id,
             round_number=target_round,
+            include_paths=include_paths,
+            exclude_paths=sorted(exclude_paths) or None,
         )
 
     async def accept_task(

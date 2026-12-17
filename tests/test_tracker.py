@@ -5,10 +5,15 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from agent_collab.controller.tracker import (
     WorkspaceTracker,
     detect_report_discrepancies,
     extract_file_diff,
+    find_scope_overlaps,
+    normalize_scope_paths,
+    path_in_scope,
 )
 
 
@@ -150,3 +155,68 @@ def test_ignore_ds_store_and_detect_discrepancies_and_rollback(tmp_path: Path) -
     assert not (workspace / "hidden.py").exists()
     assert (workspace / "keep.py").read_text(encoding="utf-8") == "x = 1\n"
     assert (workspace / "to_delete.py").read_text(encoding="utf-8") == "old = True\n"
+
+
+def test_scope_path_normalization_overlap_and_scoped_diff_rollback(tmp_path: Path) -> None:
+    """验证白名单路径规范化、重叠判定、并行变更隔离、越界告警与作用域安全回滚。"""
+    assert normalize_scope_paths(["./src/llm/", "src/llm", "tests/test_llm.py"]) == [
+        "src/llm",
+        "tests/test_llm.py",
+    ]
+    with pytest.raises(ValueError):
+        normalize_scope_paths(["/etc/passwd"])
+    with pytest.raises(ValueError):
+        normalize_scope_paths(["../escape.py"])
+
+    assert path_in_scope("src/llm/client.py", ["src/llm"]) is True
+    assert path_in_scope("src/task/worker.py", ["src/llm"]) is False
+    assert find_scope_overlaps(["src/llm"], ["src/task"]) == []
+    assert find_scope_overlaps(["src/llm"], ["src/llm/client.py"]) != []
+    assert find_scope_overlaps([], ["src/task"]) == ["<workspace-wide>"]
+
+    ws = tmp_path / "scoped_ws"
+    (ws / "src" / "llm").mkdir(parents=True)
+    (ws / "src" / "task").mkdir(parents=True)
+    (ws / "src" / "llm" / "a.py").write_text("v = 1\n", encoding="utf-8")
+    (ws / "src" / "task" / "b.py").write_text("v = 1\n", encoding="utf-8")
+    (ws / "README.md").write_text("init\n", encoding="utf-8")
+
+    task_dir = ws / ".agents" / ".agent-collab" / "tasks" / "t_scope"
+    tracker = WorkspaceTracker(ws, task_dir / "snapshots")
+    before = tracker.capture(cache_text_blobs=True)
+
+    # 模拟本任务改了 src/llm/a.py，同时越界改了 README.md，而兄弟任务改了 src/task/b.py
+    (ws / "src" / "llm" / "a.py").write_text("v = 2\n", encoding="utf-8")
+    (ws / "README.md").write_text("oops\n", encoding="utf-8")
+    (ws / "src" / "task" / "b.py").write_text("peer = 99\n", encoding="utf-8")
+
+    after = tracker.capture(cache_text_blobs=True)
+    summary = tracker.diff(
+        before,
+        after,
+        task_dir / "diff.patch",
+        allowed_paths=["src/llm"],
+        concurrent_peer_paths=["src/task"],
+    )
+    assert summary.modified == ["README.md", "src/llm/a.py"]
+    assert summary.out_of_scope_changes == ["README.md"]
+    assert summary.excluded_concurrent_changes == ["src/task/b.py"]
+    patch_text = (task_dir / "diff.patch").read_text(encoding="utf-8")
+    assert "src/task/b.py" not in patch_text
+    assert "README.md" in patch_text
+
+    discrepancies = detect_report_discrepancies(ws, summary, "更新了 `src/llm/a.py` 和 `README.md`")
+    assert any("out_of_scope_change" in d and "README.md" in d for d in discrepancies)
+
+    # 仅回滚本任务白名单与越界改动，同时保护兄弟任务 src/task/b.py
+    rb = tracker.rollback_to_snapshot(
+        before,
+        task_id="t_scope",
+        round_number=1,
+        include_paths=["src/llm", "README.md"],
+        exclude_paths=["src/task"],
+    )
+    assert set(rb.restored_files) == {"src/llm/a.py", "README.md"}
+    assert (ws / "src" / "llm" / "a.py").read_text(encoding="utf-8") == "v = 1\n"
+    assert (ws / "README.md").read_text(encoding="utf-8") == "init\n"
+    assert (ws / "src" / "task" / "b.py").read_text(encoding="utf-8") == "peer = 99\n"

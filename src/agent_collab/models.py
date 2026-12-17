@@ -71,6 +71,14 @@ class TokenUsage(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
 
+    @property
+    def cache_hit_rate(self) -> float | None:
+        """计算输入缓存命中率（0.0 ~ 1.0），无输入时返回 None。"""
+        denom = self.input_tokens + self.cache_read_tokens
+        if denom <= 0:
+            return None
+        return round(self.cache_read_tokens / denom, 4)
+
 
 class ChangeSummary(BaseModel):
     """客观探测到的工作区文件变更摘要。"""
@@ -83,6 +91,10 @@ class ChangeSummary(BaseModel):
     agent_artifacts_created: list[str] = Field(default_factory=list)
     agent_artifacts_modified: list[str] = Field(default_factory=list)
     agent_artifacts_deleted: list[str] = Field(default_factory=list)
+    # 当任务声明了 allowed_paths 时，记录越界修改的白名单外业务文件
+    out_of_scope_changes: list[str] = Field(default_factory=list)
+    # 并行调度期间自动排除的、归属于同工作区兄弟任务作用域的文件变更
+    excluded_concurrent_changes: list[str] = Field(default_factory=list)
     # 客观变更与辅助 Agent 自报内容之间的差异提醒
     discrepancies: list[str] = Field(default_factory=list)
     diff_path: str | None = None
@@ -150,6 +162,7 @@ class RoundRecord(BaseModel):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     started_at: datetime = Field(default_factory=utc_now)
     finished_at: datetime | None = None
+    duration_sec: float | None = None
     worker_report: str = ""
     error_code: str | None = None
     error_message: str | None = None
@@ -181,6 +194,8 @@ class TaskRecord(BaseModel):
     policy: ExecutionPolicy = ExecutionPolicy.WORKSPACE_WRITE
     model: str | None = None
     reasoning_effort: str | None = None
+    allowed_paths: list[str] = Field(default_factory=list)
+    extra_writable_dirs: list[str] = Field(default_factory=list)
     status: TaskStatus = TaskStatus.PENDING
     session_id: str | None = None
     current_round: int = 0

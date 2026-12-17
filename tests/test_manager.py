@@ -10,9 +10,14 @@ import pytest
 
 from agent_collab.adapters.deepseek import DeepSeekHarnessAdapter
 from agent_collab.config import ENV_COLLAB_DEPTH
-from agent_collab.controller.manager import RecursionForbiddenError, TaskManager
+from agent_collab.controller.manager import (
+    ParallelConflictError,
+    RecursionForbiddenError,
+    TaskManager,
+)
 from agent_collab.controller.registry import WorkerRegistry
-from agent_collab.models import TaskStatus
+from agent_collab.host.mcp_server import format_task_view
+from agent_collab.models import ExecutionPolicy, TaskStatus
 
 
 def _create_mock_dsh(path: Path) -> Path:
@@ -160,3 +165,153 @@ async def test_load_list_and_rollback_round(tmp_path: Path) -> None:
     assert rb.removed_files == ["calc.py"]
     assert not (ws / "calc.py").exists()
     assert (ws / "existing.py").read_text(encoding="utf-8") == "v = 0\n"
+
+
+def _create_parallel_mock_dsh(path: Path) -> Path:
+    """模拟支持延时、环境变量断言与分模块写入的 mock dsh。"""
+    path.write_text(
+        f"""#!{sys.executable}
+import json, os, re, sys, time
+from pathlib import Path
+
+prompt = sys.stdin.read()
+uv_cache = os.environ.get("UV_CACHE_DIR", "")
+assert ".agents/.agent-collab/cache/uv" in uv_cache, f"unexpected UV_CACHE_DIR={{uv_cache}}"
+
+delay_m = re.search(r"SLEEP=([0-9.]+)", prompt)
+if delay_m:
+    time.sleep(float(delay_m.group(1)))
+
+target_m = re.search(r"WRITE=([^\\s]+)", prompt)
+target = target_m.group(1) if target_m else "out.txt"
+p = Path(target)
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(f"written by {{os.environ.get('AGENT_COLLAB_TASK_ID')}}\\n", encoding="utf-8")
+
+print(json.dumps({{"type": "session", "sessionId": f"s-{{target}}"}}), flush=True)
+print(
+    json.dumps({{
+        "type": "status",
+        "phase": "step_end",
+        "turn": 1,
+        "step": 2,
+        "usage": {{"inputTokens": 100, "cacheReadTokens": 900, "outputTokens": 50, "totalTokens": 1050}},
+    }}),
+    flush=True,
+)
+print(
+    json.dumps({{
+        "type": "final",
+        "sessionId": f"s-{{target}}",
+        "reason": {{"kind": "completed"}},
+        "text": f"已完成 `{{target}}`",
+    }}),
+    flush=True,
+)
+""",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+@pytest.mark.asyncio
+async def test_sandbox_env_prompt_hints_and_parallel_dispatch_wait_tasks(tmp_path: Path) -> None:
+    """验证沙箱缓存重定向、.venv 提示注入、并行冲突拦截、无冲突并行派发、wait_tasks 与并行安全回滚。"""
+    mock_dsh = _create_parallel_mock_dsh(tmp_path / "parallel_dsh.py")
+    registry = WorkerRegistry()
+    registry.register(DeepSeekHarnessAdapter(executable=str(mock_dsh), use_account_patch=False))
+    manager = TaskManager(registry=registry)
+
+    ws = tmp_path / "ws_parallel"
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    (ws / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+    # 1. 启动任务 A（限定 src/llm，耗时 0.8s）
+    t_a = await manager.dispatch_task(
+        worker="deepseek",
+        workspace=ws,
+        title="开发 LLM 模块",
+        plan_markdown="SLEEP=0.8 WRITE=src/llm/client.py",
+        allowed_paths=["src/llm"],
+    )
+
+    # 验证 prompt 自动注入了 .venv/bin/python -m pytest -q 与白名单红线
+    prompt_a = Path(t_a.rounds[0].prompt_file or "").read_text(encoding="utf-8")
+    assert ".venv/bin/python -m pytest -q" in prompt_a
+    assert "src/llm" in prompt_a
+
+    # 2. 同工作区尝试派发无白名单或重叠白名单的写任务 -> 必须拦截
+    with pytest.raises(ParallelConflictError, match="PARALLEL_CONFLICT"):
+        await manager.dispatch_task(
+            worker="deepseek",
+            workspace=ws,
+            title="未声明白名单冲突任务",
+            plan_markdown="WRITE=src/other.py",
+        )
+    with pytest.raises(ParallelConflictError, match="PARALLEL_CONFLICT"):
+        await manager.dispatch_task(
+            worker="deepseek",
+            workspace=ws,
+            title="白名单重叠冲突任务",
+            plan_markdown="WRITE=src/llm/sub.py",
+            allowed_paths=["src/llm/sub.py"],
+        )
+
+    # 3. 派发无冲突写任务 B（限定 src/task，耗时 0.15s）与只读任务 C -> 全部放行并行！
+    t_b = await manager.dispatch_task(
+        worker="deepseek",
+        workspace=ws,
+        title="开发 Task 模块",
+        plan_markdown="SLEEP=0.15 WRITE=src/task/engine.py",
+        allowed_paths=["src/task"],
+    )
+    t_ro = await manager.dispatch_task(
+        worker="deepseek",
+        workspace=ws,
+        title="只读巡检",
+        plan_markdown="SLEEP=0.05 WRITE=.agents/deepseek/ro.txt",
+        policy=ExecutionPolicy.READ_ONLY,
+    )
+
+    # 4. wait_tasks(first_completed)：快任务先完成立刻唤醒，慢任务 A 仍在运行
+    batch1 = await manager.wait_tasks(
+        [t_a.task_id, t_b.task_id],
+        wait_sec=5.0,
+        return_when="first_completed",
+    )
+    by_id1 = {r.task_id: r for r in batch1}
+    assert by_id1[t_b.task_id].status == TaskStatus.AWAITING_REVIEW
+    assert by_id1[t_a.task_id].status == TaskStatus.RUNNING
+
+    # 验证运行中紧凑视图极简且包含 elapsed_sec，已完成紧凑视图包含 cache_hit_rate
+    running_view = format_task_view(by_id1[t_a.task_id], compact=True)
+    assert "elapsed_sec" in running_view
+    assert "rounds" not in running_view
+    done_view = format_task_view(by_id1[t_b.task_id], compact=True)
+    assert done_view["latest_round"]["usage"]["cache_hit_rate"] == 0.9
+    assert done_view["latest_round"]["duration_sec"] is not None
+
+    # 5. wait_tasks(all_completed) 等待全部完成，核验双方变更精准隔离、不互相污染
+    batch2 = await manager.wait_tasks(
+        [t_a.task_id, t_b.task_id, t_ro.task_id],
+        wait_sec=5.0,
+        return_when="all_completed",
+    )
+    by_id2 = {r.task_id: r for r in batch2}
+    assert by_id2[t_a.task_id].status == TaskStatus.AWAITING_REVIEW
+    ch_a = by_id2[t_a.task_id].rounds[0].changes
+    ch_b = by_id2[t_b.task_id].rounds[0].changes
+    assert ch_a is not None and ch_b is not None
+    assert ch_a.created == ["src/llm/client.py"]
+    assert ch_a.excluded_concurrent_changes == ["src/task/engine.py"]
+    assert ch_a.discrepancies == []
+    assert ch_b.created == ["src/task/engine.py"]
+    assert ch_b.discrepancies == []
+
+    # 6. 并行安全回滚：回滚任务 A 只删除 src/llm/client.py，任务 B 的 src/task/engine.py 完好无损
+    rb_a = await manager.rollback_round(t_a.task_id, round_number=1)
+    assert rb_a.removed_files == ["src/llm/client.py"]
+    assert not (ws / "src" / "llm" / "client.py").exists()
+    assert (ws / "src" / "task" / "engine.py").is_file()

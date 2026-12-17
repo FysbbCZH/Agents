@@ -126,9 +126,12 @@ Task 应按依赖顺序排列，粒度以能够独立验证一个明确结果为
 当环境已接入 `agent-collab` MCP（且用户未禁止多 Agent 协作）时，第 5 步的编码与测试可采用「**主 Agent 编排验收 + 辅助 Agent 执行编码**」分工，单 Agent 流程依然完全兼容：
 
 - **主 Agent 独占职责（禁止委派）**：Spec 基线复核、Plan 生命周期状态流转、`.agents/tasks/*.task.md` 批次创建与 `pending / running / done` 状态更新、最终整体验证与交付报告。
-- **派发粒度与门槛**：遵循 `agent-collab` 的路由门槛——单文件小改或简单运维命令由主 Agent 直接完成；独立模块开发、多文件改造或成套单测派发给辅助 Agent（如 `deepseek`），强相关的连续 Task 可合并一次派发以摊薄冷启动开销。
-- **派发必须注入的保护红线**：在 `dispatch_task` 的 `plan_markdown` 中明确列出对应 Task 的目标、验收标准和允许修改的文件白名单，并显式禁止辅助 Agent 修改 `specs/`、`.agents/plans/`、`.agents/tasks/`；若现有代码事实迫使 Plan 必须修改，辅助 Agent 须立即停止并上报，由主 Agent 回到 `$dev-by-spec` 重新同步审批。
-- **双轨核查与回滚**：辅助 Agent 返回后，主 Agent 必须检查 `get_task_diff`、`agent_artifacts_*` 与 `discrepancies`，确认未越界触碰 `specs/`、`.agents/plans/`、`.agents/tasks/` 或无关文件，并独立运行验证；发现问题用 `request_revision` 返工，改坏可用 `rollback_round` 一键回滚至本轮前快照，验证全通过后方可将对应 Task 标记为 `done`。
+- **派发粒度、无冲突并行与参数节奏**：
+  - 遵循 `agent-collab` 的路由门槛——单文件小改或简单运维命令由主 Agent 直接完成；独立模块开发、多文件改造或成套单测派发给辅助 Agent（如 `deepseek`，默认 `reasoning_effort="high"`，勿对 `deepseek-flash` 传 `"medium"`），强相关的连续 Task 可合并一次派发以摊薄冷启动开销。
+  - **无冲突模块并行派发**：若批次中存在无前后依赖且「涉及的文件」完全不重叠的 Task，可将它们同时推进为 `running`，携带各自精确的 `allowed_paths` 并行调用 `dispatch_task`，并用 `wait_tasks(wait_sec=60~90, return_when="first_completed")` 实现先完成先验收的流水线并行。
+  - **减少轮询与沙箱探索**：在 `plan_markdown` 中直接指定沙箱友好的测试命令（如 `.venv/bin/python -m pytest -q`）；预计 3~5 分钟的中大型任务 `wait_sec` 设为 `60~90`。
+- **派发必须注入的保护红线**：在 `dispatch_task` 同时传入精确的 `allowed_paths` 白名单，并在 `plan_markdown` 中明确列出对应 Task 的目标、验收标准和禁止修改 `specs/`、`.agents/plans/`、`.agents/tasks/` 的硬红线；若现有代码事实迫使 Plan 必须修改，辅助 Agent 须立即停止并上报，由主 Agent 回到 `$dev-by-spec` 重新同步审批。
+- **双轨核查与回滚**：辅助 Agent 返回后，主 Agent 必须检查 `get_task_diff`、`out_of_scope_changes`、`agent_artifacts_*` 与 `discrepancies`，确认未越界触碰 `specs/`、`.agents/plans/`、`.agents/tasks/` 或无关文件，并独立运行验证；发现问题用 `request_revision` 返工，改坏可用 `rollback_round` 一键回滚至本轮前快照（并行模式下自动保护兄弟任务），验证全通过后方可将对应 Task 标记为 `done`。
 
 ## 6. Plan 更新与中断恢复
 

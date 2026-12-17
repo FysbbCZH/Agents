@@ -30,12 +30,24 @@ POLICY_TO_DSH_PRESET: dict[ExecutionPolicy, str] = {
 }
 
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+DEFAULT_ACCOUNT_MODEL = "deepseek-flash"
+DEFAULT_REASONING_EFFORT = "high"
+# 已知模型不支持特定 reasoningEffort 时的安全映射，避免 1~2 秒前置参数失败
+MODEL_REASONING_EFFORT_ALIASES: dict[str, dict[str, str]] = {
+    "deepseek-flash": {
+        "medium": "high",
+    },
+}
+
+
+def _get_desktop_patch_path() -> Path:
+    dsh_home = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh")))
+    return dsh_home / "profiles" / "desktop" / "cordis.patch.yml"
 
 
 def has_desktop_account_setup() -> bool:
     """检查用户是否已在 ~/.dsh 桌面端配置了 DeepSeek 账号登录。"""
-    dsh_home = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh")))
-    desktop_patch = dsh_home / "profiles" / "desktop" / "cordis.patch.yml"
+    desktop_patch = _get_desktop_patch_path()
     if not desktop_patch.is_file():
         return False
     try:
@@ -45,6 +57,57 @@ def has_desktop_account_setup() -> bool:
     return "deepseek-account" in content
 
 
+def read_desktop_account_defaults() -> tuple[str | None, str | None]:
+    """从桌面端 cordis.patch.yml 中轻量提取 agent-default-model 的默认 model 与 reasoningEffort。"""
+    desktop_patch = _get_desktop_patch_path()
+    if not desktop_patch.is_file():
+        return None, None
+    try:
+        lines = desktop_patch.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None, None
+
+    in_target_block = False
+    model: str | None = None
+    effort: str | None = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- id:"):
+            in_target_block = stripped.split(":", 1)[1].strip().strip("\"'") == "agent-default-model"
+            continue
+        if not in_target_block:
+            continue
+        if stripped.startswith("model:"):
+            val = stripped.split(":", 1)[1].strip().strip("\"'")
+            if val:
+                model = val
+        elif stripped.startswith("reasoningEffort:"):
+            val = stripped.split(":", 1)[1].strip().strip("\"'")
+            if val in VALID_REASONING_EFFORTS:
+                effort = val
+    return model, effort
+
+
+def normalize_reasoning_effort(
+    model: str | None,
+    reasoning_effort: str | None,
+) -> str | None:
+    """校验并按模型兼容性归一化 reasoning_effort（如 deepseek-flash 不支持 medium 时自动升级为 high）。"""
+    if reasoning_effort is None:
+        return None
+    if reasoning_effort not in VALID_REASONING_EFFORTS:
+        raise ValueError(
+            f"不支持的 reasoning_effort={reasoning_effort!r}，可选: {sorted(VALID_REASONING_EFFORTS)}"
+        )
+    if model:
+        aliases = MODEL_REASONING_EFFORT_ALIASES.get(model)
+        if aliases and reasoning_effort in aliases:
+            return aliases[reasoning_effort]
+    return reasoning_effort
+
+
 def build_runtime_patch_yaml(
     *,
     enable_account_auth: bool,
@@ -52,10 +115,8 @@ def build_runtime_patch_yaml(
     reasoning_effort: str | None = None,
 ) -> str | None:
     """根据认证方式与模型参数动态生成 dsh --patch YAML 内容。"""
-    if reasoning_effort is not None and reasoning_effort not in VALID_REASONING_EFFORTS:
-        raise ValueError(
-            f"不支持的 reasoning_effort={reasoning_effort!r}，可选: {sorted(VALID_REASONING_EFFORTS)}"
-        )
+    effective_model = model or (DEFAULT_ACCOUNT_MODEL if enable_account_auth else None)
+    effective_effort = normalize_reasoning_effort(effective_model, reasoning_effort)
 
     blocks: list[str] = []
     if enable_account_auth:
@@ -71,12 +132,10 @@ def build_runtime_patch_yaml(
     model_cfg_lines: list[str] = []
     if enable_account_auth:
         model_cfg_lines.append("    provider: deepseek-account")
-    if model:
-        model_cfg_lines.append(f"    model: {model}")
-    elif enable_account_auth:
-        model_cfg_lines.append("    model: deepseek-flash")
-    if reasoning_effort:
-        model_cfg_lines.append(f"    reasoningEffort: {reasoning_effort}")
+    if effective_model:
+        model_cfg_lines.append(f"    model: {effective_model}")
+    if effective_effort:
+        model_cfg_lines.append(f"    reasoningEffort: {effective_effort}")
 
     if model_cfg_lines:
         blocks.append(
@@ -223,7 +282,7 @@ class DeepSeekHarnessAdapter(WorkerAdapter):
         self,
         executable: str | None = None,
         use_account_patch: bool | None = None,
-        default_reasoning_effort: str = "medium",
+        default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     ) -> None:
         self._explicit_executable = executable
         # None 表示自动判断：若未设置 DEEPSEEK_API_KEY 且本机已配置桌面账号登录，则自动启用 --patch 复用账号态
@@ -259,15 +318,35 @@ class DeepSeekHarnessAdapter(WorkerAdapter):
             return False
         return has_desktop_account_setup()
 
+    def _resolve_model_and_effort(
+        self,
+        *,
+        enable_account: bool,
+        model: str | None,
+        reasoning_effort: str | None,
+    ) -> tuple[str | None, str | None]:
+        """解析实际生效的 model 与 reasoning_effort（自动兼容桌面默认与模型限制）。"""
+        if enable_account:
+            desktop_model, desktop_effort = read_desktop_account_defaults()
+            eff_model = model or desktop_model or DEFAULT_ACCOUNT_MODEL
+            raw_effort = reasoning_effort or desktop_effort or self._default_reasoning_effort
+        else:
+            eff_model = model
+            raw_effort = reasoning_effort
+        eff_effort = normalize_reasoning_effort(eff_model, raw_effort)
+        return eff_model, eff_effort
+
     def _write_runtime_patch(self, req: WorkerRunRequest) -> Path | None:
         enable_account = self._should_use_account_patch()
-        effort = req.reasoning_effort
-        if effort is None and enable_account:
-            effort = self._default_reasoning_effort
+        eff_model, eff_effort = self._resolve_model_and_effort(
+            enable_account=enable_account,
+            model=req.model,
+            reasoning_effort=req.reasoning_effort,
+        )
         yaml_content = build_runtime_patch_yaml(
             enable_account_auth=enable_account,
-            model=req.model,
-            reasoning_effort=effort,
+            model=eff_model,
+            reasoning_effort=eff_effort,
         )
         if yaml_content is None:
             return None
@@ -327,10 +406,21 @@ class DeepSeekHarnessAdapter(WorkerAdapter):
             version = stdout.decode("utf-8", errors="replace").strip()
             env_key_present = bool(os.environ.get("DEEPSEEK_API_KEY"))
             desktop_account_ready = has_desktop_account_setup()
+            desktop_model, desktop_effort = (
+                read_desktop_account_defaults() if desktop_account_ready else (None, None)
+            )
+            eff_default_model = desktop_model or DEFAULT_ACCOUNT_MODEL
+            eff_default_effort = normalize_reasoning_effort(
+                eff_default_model,
+                desktop_effort or self._default_reasoning_effort,
+            )
             if env_key_present:
                 msg = "dsh CLI 就绪（将使用环境变量 DEEPSEEK_API_KEY）。"
             elif desktop_account_ready:
-                msg = f"dsh CLI 就绪（检测到桌面版 DeepSeek 账号配置，将自动通过 --patch 复用账号登录态，默认 reasoningEffort={self._default_reasoning_effort}）。"
+                msg = (
+                    f"dsh CLI 就绪（检测到桌面版 DeepSeek 账号配置，将自动通过 --patch 复用账号登录态，"
+                    f"默认 model={eff_default_model}，reasoningEffort={eff_default_effort}）。"
+                )
             else:
                 msg = "dsh CLI 就绪。（未检测到 DEEPSEEK_API_KEY 或桌面账号配置，运行时可能报 MISSING_CREDENTIAL。）"
             return HealthStatus(
@@ -342,7 +432,12 @@ class DeepSeekHarnessAdapter(WorkerAdapter):
                 details={
                     "env_api_key_present": env_key_present,
                     "desktop_account_ready": desktop_account_ready,
-                    "default_reasoning_effort": self._default_reasoning_effort,
+                    "default_model": eff_default_model,
+                    "default_reasoning_effort": eff_default_effort,
+                    "recommended_reasoning_efforts": ["high", "low"],
+                    "reasoning_effort_notes": (
+                        "deepseek-flash 不支持 medium（若传入 medium 将自动映射为 high 以避免前置报错）。"
+                    ),
                     "stderr": stderr.decode("utf-8", errors="replace").strip(),
                 },
             )

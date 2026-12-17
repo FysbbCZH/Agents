@@ -60,6 +60,11 @@ def get_collab_root(workspace: Path) -> Path:
     return workspace.resolve() / AGENTS_ROOT_DIRNAME / COLLAB_DIRNAME
 
 
+def get_collab_cache_dir(workspace: Path) -> Path:
+    """返回目标工作区下的沙箱可写缓存目录：<workspace>/.agents/.agent-collab/cache。"""
+    return get_collab_root(workspace) / "cache"
+
+
 def get_worker_scratch_dir(workspace: Path, worker_name: str) -> Path:
     """返回指定辅助 Agent 的专属临时产物目录：<workspace>/.agents/<worker_name>。"""
     return workspace.resolve() / AGENTS_ROOT_DIRNAME / worker_name

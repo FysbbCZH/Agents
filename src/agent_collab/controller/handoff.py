@@ -13,6 +13,56 @@ from agent_collab.config import (
 from agent_collab.models import RoundRecord, TaskRecord
 
 
+def detect_workspace_toolchain_hints(workspace: Path) -> list[str]:
+    """静态探测目标工作区本地虚拟环境/工具链，生成沙箱直达命令提示以避免无效探索。"""
+    hints: list[str] = []
+    ws = workspace.resolve()
+
+    # 1. 检测本地 Python 虚拟环境（避开沙箱内 ~/.cache/uv 只读限制）
+    venv_py_candidates = (
+        ".venv/bin/python",
+        "venv/bin/python",
+        ".venv/Scripts/python.exe",
+        "venv/Scripts/python.exe",
+    )
+    found_py: str | None = None
+    for rel_py in venv_py_candidates:
+        if (ws / rel_py).is_file():
+            found_py = rel_py
+            break
+
+    if found_py:
+        has_pytest_ctx = (
+            (ws / Path(found_py).parent / "pytest").is_file()
+            or (ws / Path(found_py).parent / "pytest.exe").is_file()
+            or (ws / "tests").is_dir()
+            or (ws / "pyproject.toml").is_file()
+        )
+        if has_pytest_ctx:
+            hints.append(
+                f"检测到本地 Python 虚拟环境 `{found_py}`：运行单元测试请直接使用 "
+                f"`{found_py} -m pytest -q`（或 `{found_py} ...`），"
+                "避免使用 `uv run`，以防沙箱内遇到 `~/.cache/uv` 权限或同步探索开销。"
+            )
+        else:
+            hints.append(
+                f"检测到本地 Python 虚拟环境 `{found_py}`：执行 Python 命令请优先直接使用该解释器，避免 `uv run`。"
+            )
+
+    # 2. 检测本地 Node.js 工具链
+    if (ws / "package.json").is_file() and (ws / "node_modules" / ".bin").is_dir():
+        hints.append(
+            "检测到本地 `node_modules/.bin`：运行测试/检查请优先使用项目本地脚本或 `./node_modules/.bin/...`，避免 `npx` 联网拉取。"
+        )
+
+    # 3. 说明框架已自动重定向常见工具缓存至工作区内可写目录
+    hints.append(
+        "框架已将 `UV_CACHE_DIR` / `PIP_CACHE_DIR` / `RUFF_CACHE_DIR` / `MYPY_CACHE_DIR` / `XDG_CACHE_HOME` / `TMPDIR` "
+        "自动重定向到工作区内可写目录，无需额外摸索绕过 `~/.cache` 只读限制。"
+    )
+    return hints
+
+
 class HandoffStore:
     """负责任务目录创建、plan/feedback/result 读写以及标准化提示词拼装。"""
 
@@ -81,10 +131,24 @@ class HandoffStore:
         title: str,
         worker_name: str,
         plan_markdown: str,
+        allowed_paths: list[str] | None = None,
     ) -> str:
-        """构造首次派发给辅助 Agent 的标准化提示词，注入目录与汇报规范。"""
+        """构造首次派发给辅助 Agent 的标准化提示词，注入目录、作用域与沙箱环境规范。"""
         scratch_rel = f"{AGENTS_ROOT_DIRNAME}/{worker_name}/"
         plan_rel = f"{COLLAB_METADATA_REL_PREFIX}/tasks/{self.task_id}/plan.md"
+
+        scope_block = ""
+        if allowed_paths:
+            scope_items = "\n".join(f"   - `{p}`" for p in allowed_paths)
+            scope_block = (
+                "6. **允许修改的文件/目录白名单（严禁越界）**：本次任务仅允许新建、修改或删除以下路径范围内的项目文件"
+                "（同工作区可能有其他并行辅助 Agent 正在修改其他模块，请勿触碰白名单外的任何文件）：\n"
+                f"{scope_items}\n"
+            )
+
+        toolchain_hints = detect_workspace_toolchain_hints(self.workspace)
+        env_block = "\n".join(f"- {hint}" for hint in toolchain_hints)
+
         return (
             f"# 协作任务：{title}\n"
             f"- 任务 ID：`{self.task_id}`\n"
@@ -100,7 +164,10 @@ class HandoffStore:
             "   - 你完成的改动概述\n"
             "   - 新增/修改/删除的文件路径清单\n"
             "   - 你运行过的验证命令与结果（如有）\n"
-            "   - 仍存在的问题或需要主 Agent 决策的风险点（如有）\n\n"
+            "   - 仍存在的问题或需要主 Agent 决策的风险点（如有）\n"
+            f"{scope_block}\n"
+            "## 本地沙箱环境提示\n"
+            f"{env_block}\n\n"
             "## 任务计划\n"
             f"{plan_markdown.strip()}\n"
         )
@@ -110,15 +177,21 @@ class HandoffStore:
         worker_name: str,
         round_number: int,
         feedback_markdown: str,
+        allowed_paths: list[str] | None = None,
     ) -> str:
         """构造返工轮次的提示词。"""
         scratch_rel = f"{AGENTS_ROOT_DIRNAME}/{worker_name}/"
+        scope_line = ""
+        if allowed_paths:
+            joined = "、".join(f"`{p}`" for p in allowed_paths)
+            scope_line = f"- 严禁越界修改允许白名单（{joined}）之外的文件。\n"
         return (
             f"# 返工意见（第 {round_number} 轮，任务 ID：`{self.task_id}`）\n\n"
             "主 Agent 对你上一轮的产出进行了验证，发现以下需要修改或补充的问题，请针对性修复：\n\n"
             f"{feedback_markdown.strip()}\n\n"
             "## 补充约束\n"
             f"- 临时脚本或中间数据请继续放在 `{scratch_rel}` 下。\n"
-            "- 避免启动 GUI 浏览器截图，通过单元测试/命令行验证通过后立即输出总结。\n"
+            f"{scope_line}"
+            "- 避免启动 GUI 浏览器截图，优先直接调用本地虚拟环境/测试命令验证通过后立即输出总结。\n"
             "- 修复完成后，请说明本轮具体修改了哪些文件以及验证结果。\n"
         )
