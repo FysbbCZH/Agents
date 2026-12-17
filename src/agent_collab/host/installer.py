@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 from agent_collab import __version__
@@ -36,10 +39,41 @@ def resolve_uv_executable(explicit: str | None = None) -> str:
     return "uv"
 
 
+def _is_within(path: Path, parent: Path) -> bool:
+    """判断 path 是否位于 parent 目录之下（或等于 parent）。"""
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_base_python(repo: Path) -> str:
+    """解析不依赖仓库本地 .venv 的基础 Python 解释器路径，供独立运行时创建 venv 使用。"""
+    raw = getattr(sys, "_base_executable", None) or sys.executable
+    try:
+        candidate = Path(raw).resolve()
+        if candidate.is_file() and not _is_within(candidate, repo):
+            return str(candidate)
+    except OSError:
+        pass
+    return ">=3.11"
+
+
+def _venv_bin_path(venv_dir: Path, name: str) -> Path:
+    """跨平台定位虚拟环境内的可执行文件路径。"""
+    if os.name == "nt":
+        suffix = ".exe" if not name.endswith(".exe") else ""
+        return venv_dir / "Scripts" / f"{name}{suffix}"
+    return venv_dir / "bin" / name
+
+
 class AntigravityHostAdapter(HostAdapter):
     """Antigravity 主 Agent 接入适配器（以全局 Plugin 形式安装到 ~/.gemini/config/plugins/agent-collab）。"""
 
     PLUGIN_NAME = "agent-collab"
+    RUNTIME_DIRNAME = "runtime"
+    MCP_ENTRY_NAME = "agent-collab-mcp"
 
     @property
     def name(self) -> str:
@@ -47,7 +81,10 @@ class AntigravityHostAdapter(HostAdapter):
 
     @property
     def description(self) -> str:
-        return "Google Antigravity 全局插件适配器（生成 plugin.json + mcp_config.json + skills 软链/拷贝）。"
+        return (
+            "Google Antigravity 全局插件适配器（支持 standalone 独立自托管运行时，"
+            "以及 link / copy 开发挂载模式）。"
+        )
 
     def _plugin_dir(self, target_root: Path | None) -> Path:
         base = (
@@ -71,11 +108,102 @@ class AntigravityHostAdapter(HostAdapter):
             raise FileNotFoundError(f"仓库 {skills_root} 下未找到任何包含 SKILL.md 的技能目录")
         return found
 
+    def _build_standalone_runtime(
+        self,
+        plugin_dir: Path,
+        repo: Path,
+        uv_bin: str,
+    ) -> tuple[Path, Path]:
+        """在插件目录内构建完全独立于开发仓库的虚拟环境与 MCP 可执行文件。"""
+        runtime_root = plugin_dir / self.RUNTIME_DIRNAME
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        venv_dir = runtime_root / f"venv-{uuid.uuid4().hex[:8]}"
+        base_python = _resolve_base_python(repo)
+
+        try:
+            venv_proc = subprocess.run(
+                [uv_bin, "venv", "--python", base_python, str(venv_dir)],
+                capture_output=True,
+                text=True,
+            )
+            if venv_proc.returncode != 0:
+                raise RuntimeError(
+                    f"创建独立运行环境失败: {(venv_proc.stderr or venv_proc.stdout).strip()}"
+                )
+
+            venv_python = _venv_bin_path(venv_dir, "python")
+            # 优先离线安装（利用本机 uv 缓存，极速且不依赖网络）；缓存缺失时自动回退联网安装
+            install_proc = subprocess.run(
+                [uv_bin, "pip", "install", "--python", str(venv_python), "--offline", str(repo)],
+                capture_output=True,
+                text=True,
+            )
+            if install_proc.returncode != 0:
+                install_proc = subprocess.run(
+                    [uv_bin, "pip", "install", "--python", str(venv_python), str(repo)],
+                    capture_output=True,
+                    text=True,
+                )
+            if install_proc.returncode != 0:
+                raise RuntimeError(
+                    f"安装 agent-collab 到独立运行环境失败: {(install_proc.stderr or install_proc.stdout).strip()}"
+                )
+
+            mcp_bin = _venv_bin_path(venv_dir, self.MCP_ENTRY_NAME)
+            if not mcp_bin.is_file():
+                raise RuntimeError(f"独立运行环境未生成可执行入口: {mcp_bin}")
+
+            # 脱离仓库目录验证模块导入且确保指向独立 venv 内部（非 editable 指向开发仓库）
+            verify_code = (
+                "import pathlib, agent_collab, agent_collab.host.mcp_server; "
+                "print(pathlib.Path(agent_collab.__file__).resolve())"
+            )
+            verify_proc = subprocess.run(
+                [str(venv_python), "-c", verify_code],
+                cwd=str(plugin_dir),
+                capture_output=True,
+                text=True,
+            )
+            if verify_proc.returncode != 0:
+                raise RuntimeError(
+                    f"独立运行环境导入自检失败: {(verify_proc.stderr or verify_proc.stdout).strip()}"
+                )
+            imported_file = Path(verify_proc.stdout.strip().splitlines()[-1])
+            if not _is_within(imported_file, venv_dir):
+                raise RuntimeError(
+                    f"独立运行环境隔离校验失败：模块仍指向外部路径 {imported_file}"
+                )
+        except Exception:
+            self._remove_path(venv_dir)
+            raise
+
+        return venv_dir, mcp_bin
+
+    def _cleanup_old_runtimes(self, plugin_dir: Path, keep_venv: Path | None) -> None:
+        """清理插件 runtime 目录下不再使用的旧代际 venv（删除被占用目录时静默忽略）。"""
+        runtime_root = plugin_dir / self.RUNTIME_DIRNAME
+        if not runtime_root.is_dir():
+            return
+        keep_resolved = keep_venv.resolve() if keep_venv is not None else None
+        for child in list(runtime_root.iterdir()):
+            if keep_resolved is not None and child.resolve() == keep_resolved:
+                continue
+            try:
+                self._remove_path(child)
+            except OSError:
+                pass
+        if keep_venv is None:
+            try:
+                if not any(runtime_root.iterdir()):
+                    runtime_root.rmdir()
+            except OSError:
+                pass
+
     def install(
         self,
         repo_root: Path,
         *,
-        mode: InstallMode = "link",
+        mode: InstallMode = "standalone",
         target_root: Path | None = None,
         uv_executable: str | None = None,
     ) -> HostInstallResult:
@@ -86,7 +214,28 @@ class AntigravityHostAdapter(HostAdapter):
         plugin_dir = self._plugin_dir(target_root)
         plugin_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. 写入 plugin.json
+        # 1. 根据模式准备 MCP 启动配置（standalone 先构建完新运行时再切配置，保证升级原子安全）
+        active_venv: Path | None = None
+        if mode == "standalone":
+            active_venv, mcp_bin = self._build_standalone_runtime(plugin_dir, repo, uv_bin)
+            mcp_server_entry: dict[str, object] = {
+                "command": str(mcp_bin),
+                "args": [],
+            }
+            mcp_command_str = str(mcp_bin)
+        else:
+            mcp_server_entry = {
+                "command": uv_bin,
+                "args": [
+                    "--directory",
+                    str(repo),
+                    "run",
+                    self.MCP_ENTRY_NAME,
+                ],
+            }
+            mcp_command_str = f"{uv_bin} --directory {repo} run {self.MCP_ENTRY_NAME}"
+
+        # 2. 写入 plugin.json
         plugin_manifest = {
             "name": "Agent Collab",
             "version": __version__,
@@ -97,18 +246,10 @@ class AntigravityHostAdapter(HostAdapter):
             encoding="utf-8",
         )
 
-        # 2. 写入 mcp_config.json（自动使用 uv 绝对路径与当前仓库绝对路径）
+        # 3. 写入 mcp_config.json
         mcp_config = {
             "mcpServers": {
-                "agent-collab": {
-                    "command": uv_bin,
-                    "args": [
-                        "--directory",
-                        str(repo),
-                        "run",
-                        "agent-collab-mcp",
-                    ],
-                }
+                "agent-collab": mcp_server_entry,
             }
         }
         (plugin_dir / "mcp_config.json").write_text(
@@ -116,7 +257,10 @@ class AntigravityHostAdapter(HostAdapter):
             encoding="utf-8",
         )
 
-        # 3. 挂载仓库中全部 skills/*（优先软链接以便热更新；不支持时自动降级 copy）
+        # 4. 清理旧代际独立运行时（standalone 保留最新 venv；切换回 link/copy 时清理旧 runtime）
+        self._cleanup_old_runtimes(plugin_dir, keep_venv=active_venv)
+
+        # 5. 挂载仓库中全部 skills/*（standalone/copy 独立拷贝，link 软链接热同步）
         skills_parent = plugin_dir / "skills"
         skills_parent.mkdir(parents=True, exist_ok=True)
         expected_names = {src.name for src in skill_sources}
@@ -127,6 +271,7 @@ class AntigravityHostAdapter(HostAdapter):
 
         actual_mode: InstallMode = mode
         mounted_names: list[str] = []
+        copy_ignore = shutil.ignore_patterns(".DS_Store", "__pycache__", "*.pyc")
         for src_skill_dir in skill_sources:
             dest_skill_dir = skills_parent / src_skill_dir.name
             self._remove_path(dest_skill_dir)
@@ -134,10 +279,10 @@ class AntigravityHostAdapter(HostAdapter):
                 try:
                     dest_skill_dir.symlink_to(src_skill_dir, target_is_directory=True)
                 except OSError:
-                    shutil.copytree(src_skill_dir, dest_skill_dir)
+                    shutil.copytree(src_skill_dir, dest_skill_dir, ignore=copy_ignore)
                     actual_mode = "copy"
             else:
-                shutil.copytree(src_skill_dir, dest_skill_dir)
+                shutil.copytree(src_skill_dir, dest_skill_dir, ignore=copy_ignore)
             mounted_names.append(src_skill_dir.name)
 
         details: dict[str, str] = {
@@ -145,7 +290,10 @@ class AntigravityHostAdapter(HostAdapter):
             "mcp_config": str(plugin_dir / "mcp_config.json"),
             "skills_dir": str(skills_parent),
             "skills": ", ".join(mounted_names),
+            "health": "ok",
         }
+        if active_venv is not None:
+            details["runtime_venv"] = str(active_venv)
 
         # 若同级目录存在独立的 dev-by-spec 插件且本次已内置同名技能，提示避免重复加载
         legacy_dev_by_spec = plugin_dir.parent / "dev-by-spec"
@@ -159,9 +307,10 @@ class AntigravityHostAdapter(HostAdapter):
             host=self.name,
             action="install",
             installed=True,
+            healthy=True,
             install_dir=str(plugin_dir),
             mode=actual_mode,
-            mcp_command=f"{uv_bin} --directory {repo} run agent-collab-mcp",
+            mcp_command=mcp_command_str,
             details=details,
         )
 
@@ -174,6 +323,7 @@ class AntigravityHostAdapter(HostAdapter):
             host=self.name,
             action="uninstall",
             installed=False,
+            healthy=True,
             install_dir=str(plugin_dir),
             details={"removed": str(existed)},
         )
@@ -185,33 +335,92 @@ class AntigravityHostAdapter(HostAdapter):
         installed = (plugin_dir / "plugin.json").is_file() and mcp_path.is_file()
 
         mounted_skills: list[str] = []
-        mode: str | None = None
+        broken_skills: list[str] = []
+        has_skill_symlink = False
+        has_skill_copy = False
         if skills_parent.is_dir():
             for child in sorted(skills_parent.iterdir()):
+                if child.is_symlink():
+                    has_skill_symlink = True
+                    if not child.exists():
+                        try:
+                            target = os.readlink(child)
+                        except OSError:
+                            target = "?"
+                        broken_skills.append(f"{child.name} -> {target}")
+                        continue
+                elif child.is_dir():
+                    has_skill_copy = True
                 if (child / "SKILL.md").is_file():
                     mounted_skills.append(child.name)
-                    if mode is None:
-                        mode = "link" if child.is_symlink() else "copy"
 
+        issues: list[str] = []
         mcp_cmd: str | None = None
+        is_standalone_cmd = False
         if mcp_path.is_file():
             try:
                 cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
                 srv = (cfg.get("mcpServers") or {}).get("agent-collab") or {}
-                if srv.get("command"):
-                    args = " ".join(str(a) for a in (srv.get("args") or []))
-                    mcp_cmd = f"{srv['command']} {args}".strip()
-            except (OSError, json.JSONDecodeError):
-                pass
+                cmd = srv.get("command")
+                args_list = [str(a) for a in (srv.get("args") or [])]
+                if not cmd:
+                    issues.append("mcp_config.json 缺少 agent-collab.command 配置")
+                else:
+                    mcp_cmd = f"{cmd} {' '.join(args_list)}".strip()
+                    cmd_path = Path(str(cmd))
+                    runtime_root = plugin_dir / self.RUNTIME_DIRNAME
+                    if cmd_path.is_absolute() and _is_within(cmd_path, runtime_root):
+                        is_standalone_cmd = True
+                    if cmd_path.is_absolute():
+                        if not cmd_path.is_file():
+                            issues.append(f"MCP 可执行文件不存在: {cmd_path}")
+                    elif shutil.which(str(cmd)) is None:
+                        issues.append(f"在 PATH 中找不到 MCP 命令: {cmd}")
+
+                    # 检查 --directory <path> 指向的目录是否存在（常见于仓库被移动/重命名）
+                    for idx, arg in enumerate(args_list):
+                        if arg == "--directory" and idx + 1 < len(args_list):
+                            target_dir = Path(args_list[idx + 1])
+                            if not target_dir.is_dir():
+                                issues.append(f"MCP 工作目录不存在（可能已被移动或重命名）: {target_dir}")
+            except (OSError, json.JSONDecodeError) as exc:
+                issues.append(f"mcp_config.json 读取或解析失败: {exc}")
+
+        if broken_skills:
+            issues.append(f"检测到悬空 Skill 软链接: {', '.join(broken_skills)}")
+        if installed and not mounted_skills:
+            issues.append("未检测到任何有效挂载的 Skill（缺少 SKILL.md）")
+
+        mode: str | None = None
+        if is_standalone_cmd:
+            mode = "standalone"
+        elif has_skill_symlink:
+            mode = "link"
+        elif has_skill_copy:
+            mode = "copy"
+
+        healthy = installed and not issues
+        details: dict[str, str] = {}
+        if mounted_skills:
+            details["skills"] = ", ".join(mounted_skills)
+        if not installed:
+            details["health"] = "not_installed"
+        elif healthy:
+            details["health"] = "ok"
+        else:
+            details["health"] = "broken"
+            details["issues"] = "; ".join(issues)
+            details["fix_hint"] = "请在仓库目录重新执行: uv run agent-collab-install --host antigravity"
 
         return HostInstallResult(
             host=self.name,
             action="status",
             installed=installed,
+            healthy=healthy,
             install_dir=str(plugin_dir),
             mode=mode,
             mcp_command=mcp_cmd,
-            details={"skills": ", ".join(mounted_skills)} if mounted_skills else {},
+            details=details,
         )
 
     @staticmethod
@@ -259,9 +468,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("link", "copy"),
-        default="link",
-        help="Skill 挂载方式：link（软链接热同步，默认）或 copy（独立拷贝）。",
+        choices=("standalone", "link", "copy"),
+        default="standalone",
+        help=(
+            "安装模式：standalone（默认，独立虚拟环境 + 技能拷贝，彻底解耦开发目录）、"
+            "link（uv 运行开发仓库 + 技能软链接热同步）或 copy（uv 运行开发仓库 + 技能拷贝）。"
+        ),
     )
     parser.add_argument(
         "--repo",
@@ -309,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(result.model_dump_json(indent=2))
+    if args.status and result.installed and not result.healthy:
+        return 1
     return 0
 
 

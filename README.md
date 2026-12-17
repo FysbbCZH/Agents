@@ -28,13 +28,16 @@ uv run pytest -v
 
 ### 方式一：一键安装到 Antigravity（推荐）
 
-安装器会自动检测本机 `uv` 与仓库绝对路径，在 `~/.gemini/config/plugins/agent-collab/` 生成全局插件（默认使用软链接挂载 Skill，后续 `git pull` 或开发改代码后只需刷新 MCP 即可实时生效）：
+安装器默认采用 **`standalone` 独立自托管模式**，会在 `~/.gemini/config/plugins/agent-collab/` 下创建独立虚拟环境并拷贝内置 Skill，彻底与本地开发仓库解耦——即使后续移动、重命名、切分支或修改开发仓库，全局协作 MCP 依然稳定可用，且重启反重力时无需每次执行 `uv run` 同步：
 
 ```bash
-# 安装（默认 link 热同步模式；如不需要软链接可加 --mode copy）
+# 默认 standalone 独立自托管安装（开发修改仓库后重新执行本命令即可原子升级）
 uv run agent-collab-install --host antigravity
 
-# 查看安装状态
+# 如需开发调试并热同步源码/Skill，可显式切换到 link 模式
+uv run agent-collab-install --host antigravity --mode link
+
+# 查看安装状态与健康自检（自动排查断链、缺失目录或失效命令）
 uv run agent-collab-install --host antigravity --status
 
 # 卸载

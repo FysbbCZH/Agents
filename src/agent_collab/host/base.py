@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-InstallMode = Literal["link", "copy"]
+InstallMode = Literal["standalone", "link", "copy"]
 
 
 class HostInstallResult(BaseModel):
@@ -17,6 +17,7 @@ class HostInstallResult(BaseModel):
     host: str
     action: str  # "install" | "uninstall" | "status"
     installed: bool
+    healthy: bool = True
     install_dir: str
     mode: str | None = None
     mcp_command: str | None = None
@@ -41,7 +42,7 @@ class HostAdapter(ABC):
         self,
         repo_root: Path,
         *,
-        mode: InstallMode = "link",
+        mode: InstallMode = "standalone",
         target_root: Path | None = None,
         uv_executable: str | None = None,
     ) -> HostInstallResult:
