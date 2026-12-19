@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,7 +15,7 @@ from agent_collab.config import (
     get_collab_root,
     get_recursion_depth,
 )
-from agent_collab.controller.handoff import HandoffStore
+from agent_collab.controller.handoff import HandoffStore, generate_task_id
 from agent_collab.controller.registry import WorkerRegistry, create_default_registry
 from agent_collab.controller.tracker import (
     WorkspaceSnapshot,
@@ -215,6 +214,7 @@ class TaskManager:
         reasoning_effort: str | None = None,
         allowed_paths: list[str] | None = None,
         extra_writable_dirs: list[str | Path] | None = None,
+        slug: str | None = None,
     ) -> TaskRecord:
         """创建新任务、校验并行作用域冲突、采集并落盘 Pre-Snapshot，并异步启动辅助 Agent。"""
         self.assert_not_recursive()
@@ -234,7 +234,7 @@ class TaskManager:
         )
 
         adapter = self.registry.get(worker)
-        task_id = f"task-{uuid.uuid4().hex[:8]}"
+        task_id = generate_task_id(title=title, slug=slug)
         store = HandoffStore(ws_path, task_id)
         store.ensure_dirs(worker)
         plan_path = store.write_plan(plan_markdown)

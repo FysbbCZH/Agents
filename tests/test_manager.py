@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import re
 import stat
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from agent_collab.adapters.deepseek import DeepSeekHarnessAdapter
 from agent_collab.config import ENV_COLLAB_DEPTH
+from agent_collab.controller.handoff import HandoffStore, generate_task_id, slugify_task_name
 from agent_collab.controller.manager import (
     ParallelConflictError,
     RecursionForbiddenError,
@@ -17,7 +20,7 @@ from agent_collab.controller.manager import (
 )
 from agent_collab.controller.registry import WorkerRegistry
 from agent_collab.host.mcp_server import format_task_view
-from agent_collab.models import ExecutionPolicy, TaskStatus
+from agent_collab.models import ExecutionPolicy, TaskRecord, TaskStatus
 
 
 def _create_mock_dsh(path: Path) -> Path:
@@ -315,3 +318,115 @@ async def test_sandbox_env_prompt_hints_and_parallel_dispatch_wait_tasks(tmp_pat
     assert rb_a.removed_files == ["src/llm/client.py"]
     assert not (ws / "src" / "llm" / "client.py").exists()
     assert (ws / "src" / "task" / "engine.py").is_file()
+
+
+def test_slugify_and_generate_task_id() -> None:
+    """验证任务简介提取、安全字符清洗、宽度截断及 `<简介>-<时间戳>-<哈希>` 命名格式。"""
+    assert slugify_task_name("Add Auth Session") == "add-auth-session"
+    assert (
+        slugify_task_name("Fix: login/auth bug in user_service.py extra words")
+        == "fix-login-auth-bug-in"
+    )
+    assert slugify_task_name("Refactor TaskManager HTTPServer") == "refactor-task-manager-http-server"
+    assert slugify_task_name("开发 LLM 模块") == "开发-llm-模块"
+    assert slugify_task_name("../../etc/passwd; rm -rf /") == "etc-passwd-rm-rf"
+    assert slugify_task_name("   !!! ---   ") == "task"
+
+    # 长中文标题按显示宽度截断，避免目录名过长
+    long_zh = slugify_task_name("实现用户认证接口与单元测试模块并补充完整文档说明")
+    assert long_zh == "实现用户认证接口与单元测试模块并补充"
+
+    fixed_now = datetime(2026, 12, 19, 10, 49, 31)
+    assert (
+        generate_task_id(
+            title="实现用户认证模块",
+            slug="Add Auth Session",
+            now=fixed_now,
+            rand_hex="A1B2C3D4E5F6",
+        )
+        == "add-auth-session-20261219-104931-a1b2c3d4"
+    )
+    # 省略 slug 或 slug 无有效字符时回退到 title
+    assert (
+        generate_task_id(
+            title="Fix Cache Refresh Bug",
+            slug="   !!!  ",
+            now=fixed_now,
+            rand_hex="0123456789abcdef",
+        )
+        == "fix-cache-refresh-bug-20261219-104931-01234567"
+    )
+    assert (
+        generate_task_id(
+            title="实现加法函数",
+            now=fixed_now,
+            rand_hex="deadbeefcafebabe",
+        )
+        == "实现加法函数-20261219-104931-deadbeef"
+    )
+    # 标题与 slug 均无有效字符时回退到 task
+    assert (
+        generate_task_id(
+            title="---",
+            slug="",
+            now=fixed_now,
+            rand_hex="1234abcd9999",
+        )
+        == "task-20261219-104931-1234abcd"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_task_directory_naming_and_legacy_compatibility(tmp_path: Path) -> None:
+    """验证派发任务目录采用 `<简介>-<时间戳>-<哈希>` 命名，并完全兼容旧版 `task-<hash>` 历史目录。"""
+    mock_dsh = _create_mock_dsh(tmp_path / "mock_dsh_naming.py")
+    registry = WorkerRegistry()
+    registry.register(DeepSeekHarnessAdapter(executable=str(mock_dsh), use_account_patch=False))
+    manager = TaskManager(registry=registry)
+
+    ws = tmp_path / "ws_naming"
+    ws.mkdir()
+
+    # 预先写入一个旧版 task-<hash> 历史任务记录，验证向后兼容
+    legacy_id = "task-d1a30ae7"
+    legacy_store = HandoffStore(ws, legacy_id)
+    legacy_store.ensure_dirs("deepseek")
+    legacy_store.save_task(
+        TaskRecord(
+            task_id=legacy_id,
+            title="旧版历史任务",
+            worker="deepseek",
+            workspace=str(ws.resolve()),
+            status=TaskStatus.COMPLETED,
+        )
+    )
+
+    # 1. 显式传入 slug
+    t1 = await manager.dispatch_task(
+        worker="deepseek",
+        workspace=ws,
+        title="实现加法函数",
+        plan_markdown="在 calc.py 中实现 add(a, b)。",
+        slug="add-calc-func",
+    )
+    assert re.fullmatch(r"add-calc-func-\d{8}-\d{6}-[0-9a-f]{8}", t1.task_id)
+    assert (ws / ".agents" / ".agent-collab" / "tasks" / t1.task_id / "task.json").is_file()
+    await manager.wait_task(t1.task_id, wait_sec=10)
+
+    # 2. 省略 slug，自动从 title 提取
+    t2 = await manager.dispatch_task(
+        worker="deepseek",
+        workspace=ws,
+        title="Fix calc subtraction bug",
+        plan_markdown="修复 calc.py。",
+    )
+    assert re.fullmatch(r"fix-calc-subtraction-bug-\d{8}-\d{6}-[0-9a-f]{8}", t2.task_id)
+    assert (ws / ".agents" / ".agent-collab" / "tasks" / t2.task_id / "task.json").is_file()
+    await manager.wait_task(t2.task_id, wait_sec=10)
+
+    # 3. 跨进程扫描与加载同时兼容新版与旧版目录
+    manager2 = TaskManager(registry=registry)
+    listed_ids = {r.task_id for r in manager2.list_workspace_tasks(ws)}
+    assert {legacy_id, t1.task_id, t2.task_id}.issubset(listed_ids)
+    assert manager2.load_task(ws, legacy_id).title == "旧版历史任务"
+    assert manager2.load_task(ws, t1.task_id).title == "实现加法函数"

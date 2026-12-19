@@ -151,6 +151,7 @@ async def dispatch_task(
     reasoning_effort: str | None = None,
     allowed_paths: list[str] | None = None,
     extra_writable_dirs: list[str] | None = None,
+    slug: str | None = None,
 ) -> str:
     """向指定辅助 Agent 异步派发子任务，立刻返回 task_id 与初始状态。
 
@@ -166,6 +167,7 @@ async def dispatch_task(
         reasoning_effort: 可选，推理深度 "low" | "medium" | "high"（deepseek 默认 "high"；deepseek-flash 不支持 "medium"，传入时会自动映射为 "high"）。
         allowed_paths: 可选，允许修改的工作区相对文件/目录白名单。多个无文件重叠的模块分别指定互不重叠的 allowed_paths 后，可在同工作区安全并行派发。
         extra_writable_dirs: 可选，需额外放行写入权限的物理目录绝对路径列表（映射为 dsh --add-dir）。
+        slug: 可选，任务简短目录标识（推荐 2~5 个小写英文单词，如 "add-auth-session"），用于生成可读 task_id 与目录名（格式：`<slug>-<YYYYMMDD-HHMMSS>-<8位哈希>`）；省略时自动从 title 提取。
     """
     exec_policy = ExecutionPolicy(policy)
     record = await _manager.dispatch_task(
@@ -180,6 +182,7 @@ async def dispatch_task(
         reasoning_effort=reasoning_effort,
         allowed_paths=allowed_paths,
         extra_writable_dirs=extra_writable_dirs,
+        slug=slug,
     )
     return _to_json(format_task_view(record, compact=True))
 

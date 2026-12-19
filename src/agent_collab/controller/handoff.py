@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 from agent_collab.config import (
@@ -11,6 +15,86 @@ from agent_collab.config import (
     get_worker_scratch_dir,
 )
 from agent_collab.models import RoundRecord, TaskRecord
+
+_CAMEL_BOUNDARY_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
+_SLUG_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+
+
+def _char_width(ch: str) -> int:
+    return 1 if ord(ch) < 128 else 2
+
+
+def _truncate_token_by_width(token: str, max_width: int) -> str:
+    width = 0
+    chars: list[str] = []
+    for ch in token:
+        w = _char_width(ch)
+        if width + w > max_width:
+            break
+        chars.append(ch)
+        width += w
+    return "".join(chars)
+
+
+def slugify_task_name(
+    text: str,
+    *,
+    max_words: int = 5,
+    max_width: int = 36,
+    fallback: str = "task",
+) -> str:
+    """将任务标题或简介规范化为文件系统安全的简短目录前缀（最多 max_words 个词）。"""
+    normalized = unicodedata.normalize("NFKC", text or "").strip()
+    if not normalized:
+        return fallback
+    split_camel = _CAMEL_BOUNDARY_2.sub(
+        r"\1-\2", _CAMEL_BOUNDARY_1.sub(r"\1-\2", normalized)
+    )
+    tokens = _SLUG_TOKEN_RE.findall(split_camel.lower())
+    if not tokens:
+        return fallback
+
+    selected: list[str] = []
+    used_width = 0
+    for token in tokens[:max_words]:
+        tok_width = sum(_char_width(ch) for ch in token)
+        sep_width = 1 if selected else 0
+        if used_width + sep_width + tok_width <= max_width:
+            selected.append(token)
+            used_width += sep_width + tok_width
+        elif not selected:
+            # 首个词本身超过宽度上限（如长中文无空格标题）时按显示宽度安全截断
+            truncated = _truncate_token_by_width(token, max_width)
+            if truncated:
+                selected.append(truncated)
+            break
+        else:
+            break
+
+    return "-".join(selected) if selected else fallback
+
+
+def generate_task_id(
+    title: str = "",
+    *,
+    slug: str | None = None,
+    now: datetime | None = None,
+    rand_hex: str | None = None,
+) -> str:
+    """生成可读的任务 ID 与目录名：`<任务简介>-<YYYYMMDD-HHMMSS>-<8位哈希>`。"""
+    prefix = ""
+    if slug:
+        prefix = slugify_task_name(slug, fallback="")
+    if not prefix and title:
+        prefix = slugify_task_name(title, fallback="")
+    if not prefix:
+        prefix = "task"
+
+    local_now = now if now is not None else datetime.now()
+    timestamp = local_now.strftime("%Y%m%d-%H%M%S")
+    short_hash = (rand_hex if rand_hex is not None else uuid.uuid4().hex)[:8].lower()
+    return f"{prefix}-{timestamp}-{short_hash}"
 
 
 def detect_workspace_toolchain_hints(workspace: Path) -> list[str]:

@@ -32,7 +32,7 @@ description: 指导主 Agent 通过 agent-collab MCP 调度辅助 Agent（如 De
    - 框架会自动校验冲突（重叠或未声明白名单时自动拦截）、在 Diff 与差异校验时自动隔离兄弟任务变更，并在需要 `rollback_round` 时保护并行兄弟任务不被误伤。只读任务（`policy="read-only"`）可与任意任务无约束并行。
 
 ## 2. 异步派发与进度观测
-1. 单任务或无冲突多任务连续调用 `dispatch_task(...)` 获取 `task_id`。
+1. 单任务或无冲突多任务连续调用 `dispatch_task(...)` 获取 `task_id`；**建议传入简短的英文 `slug`**（2~5 个小写单词，连字符分隔，如 `"add-auth-session"`），框架会自动生成 `<slug>-<YYYYMMDD-HHMMSS>-<8位哈希>` 作为 `task_id` 与 `.agents/.agent-collab/tasks/` 下的目录名，方便人工排查（省略时自动从 `title` 提取）。
 2. **减少无效轮询，按体量拉大等待间隔**：
    - 单任务：调用 `wait_task(task_id, wait_sec=60)`；预计耗时 3~5 分钟的中大型任务建议设为 `wait_sec=60~90`（小任务可用 `30`），以大幅减少主 Agent 轮询轮次与上下文开销。
    - **并行多任务（推荐）**：调用 `wait_tasks(task_ids=[...], wait_sec=60~90, return_when="first_completed")`（省略 `task_ids` 时自动监听全部运行中任务）。任一任务率先完成即刻唤醒，主 Agent 可立刻审查验收先完成的任务，同时其余任务继续在后台运行，实现流水线并行。
